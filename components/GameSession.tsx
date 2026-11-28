@@ -1,5 +1,6 @@
 "use client";
 import {useEffect,useState} from 'react';
+import {ChevronLeft} from 'lucide-react';
 import {api,drinking,scoreText,games,hostKey,RoomError,saved,useRoom,useSignal,type GameId,type Room,type Seat} from '@/lib/controller/room';
 import RoomQR from './RoomQR';
 import {IslandTV} from './IslandGame';
@@ -39,7 +40,8 @@ export function Ranks({room}:{room:Room}){
  const players=[...room.players].sort((a,b)=>b.score-a.score);
  return <ol className="pt-ranks">{players.map((p,i)=><li key={p.id}><span className="pt-rank-num">{players.findIndex(person=>person.score===p.score)+1}</span><span className="pt-avatar" style={{background:p.color}}>{p.avatar}</span><b>{p.name}</b><span>{scoreText(room.game,p.score)}</span></li>)}</ol>
 }
-export default function GameSession({game,onExit}:{game:string,onExit:()=>void}){
+// `back` names where leaving goes: the game's page, or the hub view the game was started from.
+export default function GameSession({game,back:backTo,onExit}:{game:string,back:string,onExit:()=>void}){
  const selected:GameId=Object.hasOwn(games,game)?game as GameId:'quiz';
  const [seat,setSeat]=useState<Seat|null>(null),[initError,setInitError]=useState(''),[retry,setRetry]=useState(0),[confirm,setConfirm]=useState(false),[quiet,setQuiet]=useState(false),[level,setLevel]=useState<Difficulty>('normal');
  useEffect(()=>setQuiet(isMuted()),[]);
@@ -56,12 +58,12 @@ export default function GameSession({game,onExit}:{game:string,onExit:()=>void})
  const joinUrl=seat?(origin.url||origin.local)+'/join?code='+encodeURIComponent(seat.code):'';
  const missing=room?.players.filter(p=>!p.bot&&!p.connected&&!p.standIn)??[];
  const midIsland=room?.game==='settlers'&&!!room.island&&room.phase!=='results';
- const back=<button className="pt-secondary" onClick={onExit}>Game library</button>;
+ const back=<button className="pt-secondary" onClick={onExit}>Back to {backTo}</button>;
  const over=room?.phase==='results';
  const seats=room?botSeats[room.game]??0:0,bots=room?.players.filter(p=>p.bot).length??0;
  // Island bots play one way, so only other games offer a level.
  const levels=room?.game!=='settlers';
- return <main className="pt-session"><header className="pt-session-nav"><span className="pt-session-brand"><img width="35" height="35" src="/favicon.svg" alt=""/><span>Play<span style={{color:"var(--pt-lime)"}}>Together</span></span></span><button className="pt-secondary sound-button" aria-pressed={!quiet} onClick={()=>{setMuted(!quiet);setQuiet(!quiet)}}>{quiet?'🔇 Sound off':'🔊 Sound on'}</button>{back}</header>
+ return <main className="pt-session"><header className="pt-session-nav"><button className="pt-back" aria-label={'Back to '+backTo} onClick={onExit}><ChevronLeft aria-hidden/>{backTo}</button><span className="pt-session-brand"><img width="35" height="35" src="/favicon.svg" alt=""/><span>Play<span style={{color:"var(--pt-lime)"}}>Together</span></span></span><button className="pt-secondary sound-button" aria-pressed={!quiet} onClick={()=>{setMuted(!quiet);setQuiet(!quiet)}}>{quiet?'🔇 Sound off':'🔊 Sound on'}</button></header>
  {!room?<div className="pt-pane"><h1>{initError?'Room unavailable':'Opening your room…'}</h1><p>{initError||'Connecting to the game server.'}</p>{initError&&<button className="pt-primary" onClick={()=>setRetry(retry+1)}>Try again</button>}</div>:<>
  <div className="pt-game-head"><div><small>{room.phase==='lobby'?'GAME LOBBY':over?'FINAL SCORES':'NOW PLAYING'}</small><h1>{games[room.game].title}</h1></div><span className="pt-room-tag">Room <b>{room.code}</b></span></div>
  <Cheers key={room.code} room={room}/>
