@@ -49,8 +49,7 @@
  .pt-session:has(.qz-tv,.du-scene) :is(.pt-secondary,.pt-text,.pt-notice){font-size:min(1.1vw,2vh)}
  .qz-scores>span{font-size:min(1.25vw,2.25vh)}
 }
-/* Back to where the game was started from, at the left of the header. */
-.pt-session-nav{justify-content:flex-start}.pt-session-nav .sound-button{margin:0 0 0 auto}
-.pt-back{display:inline-flex;align-items:center;gap:6px;padding:10px 16px 10px 10px;min-height:44px;border-radius:10px;background:#2b2932;border:1px solid #4a4753;color:#f8f7fc;font-weight:700;white-space:nowrap}
-.pt-back svg{width:20px;height:20px}
-.pt-back:hover{background:#3a3742}
+/* Asks before a room with players in it is ended. */
+.pt-confirm{max-width:min(92vw,460px);padding:28px;border-radius:16px;background:#1d1c24;border:1px solid #4a4753;color:#f8f7fc}
+.pt-confirm::backdrop{background:#0b0b10cc}
+.pt-confirm h2{margin:0 0 8px}.pt-confirm p{margin:0 0 20px;color:#c9c7d3}

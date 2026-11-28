@@ -16,7 +16,7 @@ const night='After hours';
 function Meta({g}:{g:Game}){return <div className="meta"><span><Users/>{g.players} players</span><i/><span><Timer/>{g.duration}</span></div>}
 function Cover({g}:{g:Game}){let words=g.name.split(' ');return <div className={'cover '+g.art} style={{backgroundImage:'url(/art/'+g.art+(g.group===night||g.art==='storm'?'.svg)':'.webp)')}}><span className="coverLogo">{words[0]}<br/>{words[1]}</span></div>}
 export default function Home(){
- const [view,setView]=useState('Home'),[index,setIndex]=useState(0),[detail,setDetail]=useState<Game|null>(null),[help,setHelp]=useState(false),[playing,setPlaying]=useState(''),[recent,setRecent]=useState<string[]>([]),[resume,setResume]=useState('');const modal=useRef<HTMLDialogElement>(null),opener=useRef<{id:string|null;y:number}|null>(null);
+ const [view,setView]=useState('Home'),[index,setIndex]=useState(0),[detail,setDetail]=useState<Game|null>(null),[help,setHelp]=useState(false),[playing,setPlaying]=useState(''),[recent,setRecent]=useState<string[]>([]),[resume,setResume]=useState('');const modal=useRef<HTMLDialogElement>(null),opener=useRef<{id:string|null;y:number}|null>(null),sessionBack=useRef<(()=>void)|null>(null);
  const [profileOpen,setProfileOpen]=useState(false),[viewer,setViewer]=useState<Viewer|null>(null),[favorites,setFavorites]=useState<string[]>([]),[query,setQuery]=useState(''),[paused,setPaused]=useState(false),[heroFocus,setHeroFocus]=useState(false);
  const prefix=viewer?'pt-'+viewer.id:'pt';
  useEffect(()=>{fetch('/api/profile').then(r=>r.json() as Promise<{profile:Viewer|null}>).then(v=>setViewer(v.profile)).catch(()=>{});setPaused(window.matchMedia('(prefers-reduced-motion: reduce)').matches)},[]);
@@ -31,11 +31,11 @@ export default function Home(){
  function remember(){opener.current={id:document.activeElement?.closest('[data-back]')?.getAttribute('data-back')??null,y:window.scrollY}}
  function open(g:Game){remember();setDetail(g)}
  // Back on the remote closes a dialog, leaves a game, leaves a game page, or returns to Home.
- useRemote(()=>{if(help||profileOpen)close();else if(playing)setPlaying('');else if(detail)setDetail(null);else if(view!=='Home')nav('Home')});
+ useRemote(()=>{if(help||profileOpen)close();else if(playing)sessionBack.current?.();else if(detail)setDetail(null);else if(view!=='Home')nav('Home')});
  // Playing from a game page keeps the page underneath, so leaving the game goes back to it.
  function play(g:Game){if(!detail)remember();const arr=[g.id,...recent.filter(k=>k!==g.id)].slice(0,8);setRecent(arr);localStorage.setItem(prefix+'-recent',JSON.stringify(arr));setPlaying(g.id)}
  function nav(v:string){setView(v);setQuery('');window.scrollTo(0,0)}
- if(playing)return <GameSession game={playing} back={detail?.name??(view==='Favorites'?'Favourites':view)} onExit={()=>setPlaying('')}/>;
+ if(playing)return <GameSession game={playing} back={detail?.name??(view==='Favorites'?'Favourites':view)} onBack={leave=>{sessionBack.current=leave}} onExit={()=>setPlaying('')}/>;
  // Drinking games show up only for adult profiles.
  const library=viewer?.adult?games:games.filter(g=>g.group!==night);
  const features=['settlers','quiz','reaction'].map(id=>games.find(game=>game.id===id)!),feat=features[index];
