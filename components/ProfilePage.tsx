@@ -50,11 +50,9 @@ function NameAndAvatar({viewer}:{viewer:Viewer}){
   <p className="pNote">Saving a new name or avatar is coming soon. Photos will come from your phone with a QR code.</p>
  </section>
 }
-function Details({viewer}:{viewer:Viewer}){
+function Details(){
  return <section className="pBlock" aria-labelledby="pDetails"><h2 id="pDetails">Details</h2>
   <dl className="pDetails">
-   <div><dt>Name</dt><dd>{viewer.name}</dd></div>
-   <div><dt>Avatar</dt><dd>{viewer.avatar}</dd></div>
    <div><dt>Email</dt><dd className="pMissing">Not added yet</dd></div>
    <div><dt>Birthdate</dt><dd className="pMissing">Not shown yet</dd></div>
   </dl>
@@ -94,7 +92,7 @@ export default function ProfilePage(){
      {tab==='achievements'&&<>
       {sample&&<p className="pSample" role="note">Preview: these achievements are examples. Your real ones arrive soon.</p>}
       <Achievements earned={earned} adult={viewer.adult}/></>}
-     {tab==='profile'&&<><NameAndAvatar viewer={viewer}/><Details viewer={viewer}/></>}
+     {tab==='profile'&&<><NameAndAvatar viewer={viewer}/><Details/></>}
     </div>
    </>}
   </main></div>
