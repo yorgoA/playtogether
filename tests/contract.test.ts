@@ -81,6 +81,8 @@ describe('what the screens send is accepted', () => {
     { action: 'logoutAll' },
     { action: 'changePassword', password: 'correct horse', newPassword: 'another one' },
     { action: 'deleteAccount', password: 'correct horse' },
+    { action: 'rename', name: 'Max' },
+    { action: 'avatar', avatar: '🐸' },
   ])('profile request %j', (body) => fits(ProfileRequest, body));
 });
 
@@ -228,6 +230,14 @@ describe('what the server sends fits the contract', () => {
     );
     expect(wrong.status).toBe(401);
     fits(ErrorResponse, await wrong.json());
+    fits(
+      ProfileResponse,
+      await (await account(post('/api/profile', { action: 'rename', name: 'Max' }, { cookie }))).json(),
+    );
+    fits(
+      ProfileResponse,
+      await (await account(post('/api/profile', { action: 'avatar', avatar: '🐸' }, { cookie }))).json(),
+    );
     const out = await account(post('/api/profile', { action: 'logout' }, { cookie }));
     fits(ProfileResponse, await out.json());
   });
