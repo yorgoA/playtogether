@@ -61,9 +61,10 @@ const list:Record<string,[name:string,how:string,flags?:string][]>={
  ],
 };
 
-const slug=(s:string)=>s.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
+// Ids follow lib/controller/profile.ts in #95 (`quiz-power-trip`), so both pages agree until #83 brings the shared list.
+const slug=(s:string)=>s.toLowerCase().replace(/[^a-z]+/g,'-');
 const achievements:Achievement[]=Object.entries(list).flatMap(([game,rows])=>rows.map(([name,how,flags=''])=>({
- id:game+'.'+slug(name),game,name,how,funny:flags.includes('funny'),adult:flags.includes('adult'),secret:flags.includes('secret'),
+ id:game+'-'+slug(name),game,name,how,funny:flags.includes('funny'),adult:flags.includes('adult'),secret:flags.includes('secret'),
 })));
 
 // A game's achievements as the player may see them: adult ones only on an 18+ account.
@@ -73,8 +74,8 @@ export function gameAchievements(game:string,adult:boolean){
 
 // Nothing is awarded yet, so a signed-in player has earned nothing. In development a few are earned,
 // one of them secret, so every state of the page can be seen.
-const demo:Earned[]=['quiz.power-trip','quiz.know-it-all','reaction.quickest-hand','storm.on-a-roll','storm.lightning-rod','settlers.founder','kings.lawmaker','pyramid.poker-face']
- .map((id,i)=>({id,game:id.split('.')[0],earnedAt:Date.UTC(2026,10,3+i*3,20)}));
+const demo:Earned[]=['quiz-power-trip','quiz-know-it-all','reaction-quickest-hand','storm-on-a-roll','storm-lightning-rod','settlers-founder','kings-lawmaker','pyramid-poker-face']
+ .map((id,i)=>({id,game:id.split('-')[0],earnedAt:Date.UTC(2026,10,3+i*3,20)}));
 export async function loadProgress():Promise<Earned[]>{
  return import.meta.env.DEV?demo:[];
 }

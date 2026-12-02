@@ -30,8 +30,9 @@ export default function Home(){
  function close(){setHelp(false);setProfileOpen(false)}
  function remember(){opener.current={id:document.activeElement?.closest('[data-back]')?.getAttribute('data-back')??null,y:window.scrollY}}
  function open(g:Game){remember();setDetail(g)}
- // Back on the remote closes a dialog, leaves a game, leaves a game page, or returns to Home.
- useRemote(()=>{if(help||profileOpen)close();else if(playing)sessionBack.current?.();else if(detail)setDetail(null);else if(view!=='Home')nav('Home')});
+ // Back on the remote closes a dialog, leaves a game, leaves a game page, or returns to Home. On Home it
+ // does nothing, so the TV can close the app.
+ useRemote(()=>{if(help||profileOpen)close();else if(playing)sessionBack.current?.();else if(detail)setDetail(null);else if(view!=='Home')nav('Home');else return false;return true});
  // Playing from a game page keeps the page underneath, so leaving the game goes back to it.
  function play(g:Game){if(!detail)remember();const arr=[g.id,...recent.filter(k=>k!==g.id)].slice(0,8);setRecent(arr);localStorage.setItem(prefix+'-recent',JSON.stringify(arr));setPlaying(g.id)}
  function nav(v:string){setView(v);setQuery('');window.scrollTo(0,0)}

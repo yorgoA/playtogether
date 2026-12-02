@@ -61,8 +61,9 @@ export default function GameSession({game,back:backTo,onBack,onExit}:{game:strin
  const back=<button className="pt-secondary" onClick={onExit}>Back to {backTo}</button>;
  // Leaving a room on the TV ends it. It asks first only when someone would lose something: players have
  // joined the lobby, or a match is running. An empty lobby or the final scores close without asking.
+ // The TV stays if `end` fails, so phones are never left in a room nothing drives.
  const ask=useRef<HTMLDialogElement>(null);
- async function endRoom(){setConfirm(false);if(room&&room.phase!=='ended')await command({action:'end'});localStorage.removeItem(hostKey);onExit()}
+ async function endRoom(){setConfirm(false);if(room&&room.phase!=='ended'&&!(await command({action:'end'})))return;localStorage.removeItem(hostKey);onExit()}
  function leave(){
   if(confirm){setConfirm(false);return}
   if(!room||room.phase==='ended'){onExit();return}
