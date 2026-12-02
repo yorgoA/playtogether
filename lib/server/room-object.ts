@@ -64,7 +64,11 @@ export class RoomObject extends DurableObject {
       if (ended(before, r)) await award(r, now);
       return { status: 200, body: { ...extras, room: snapshot(r, now, extras.playerToken || token) } };
     } catch (e) {
-      if (here) await this.save(r, now);
+      if (here) {
+        await this.save(r, now);
+        // A late command can end the match before it fails. Saved in results, the match is judged now or never.
+        if (ended(before, r)) await award(r, now);
+      }
       if (e instanceof GameError) return { status: e.status, body: { error: e.message } };
       throw e;
     }
