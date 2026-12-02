@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "aea0520f-b999-491c-96f9-d6aefcf7f65e",
+  "id": "4b8c70e6-0fcc-4efc-936f-13b36a5b418e",
   "prevId": "2fdbaf9a-bb32-42df-9bde-d522453f9173",
   "tables": {
     "device_pairings": {
@@ -80,6 +80,14 @@
           "primaryKey": false,
           "notNull": true,
           "autoincrement": false
+        },
+        "tv": {
+          "name": "tv",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "default": false
         }
       },
       "indexes": {

@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:workers';
 import { readText } from './body';
 
-type Profile = { id: string; name: string; birthday: string; avatar: string };
+type Profile = { id: string; name: string; birthday: string; avatar: string; tv?: boolean };
 const cookie = 'pt_profile';
 const hex = (bytes: ArrayBuffer) =>
   Array.from(new Uint8Array(bytes), (v) => v.toString(16).padStart(2, '0')).join('');
@@ -36,10 +36,11 @@ export async function current(req: Request) {
   const value = token(req);
   if (!value) return null;
   return env.DB.prepare(
-    'SELECT p.id,p.name,p.birthday,p.avatar FROM profiles p JOIN profile_sessions s ON s.profile_id=p.id WHERE s.token=? AND s.expires>?',
+    'SELECT p.id,p.name,p.birthday,p.avatar,s.tv FROM profiles p JOIN profile_sessions s ON s.profile_id=p.id WHERE s.token=? AND s.expires>?',
   )
     .bind(await hashToken(value), Date.now())
-    .first<Profile>();
+    .first<Omit<Profile, 'tv'> & { tv: number }>()
+    .then((p) => (p ? { ...p, tv: p.tv === 1 } : null));
 }
 export function publicProfile(p: Profile | null) {
   if (!p) return null;

@@ -6,4 +6,5 @@ CREATE TABLE `device_pairings` (
 );
 --> statement-breakpoint
 CREATE UNIQUE INDEX `device_pairings_secret_unique` ON `device_pairings` (`secret`);--> statement-breakpoint
-CREATE INDEX `device_pairings_expires_idx` ON `device_pairings` (`expires`);
+CREATE INDEX `device_pairings_expires_idx` ON `device_pairings` (`expires`);--> statement-breakpoint
+ALTER TABLE `profile_sessions` ADD `tv` integer DEFAULT false NOT NULL;

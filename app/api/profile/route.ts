@@ -62,21 +62,19 @@ async function guess(row: Row | null, password: string, key: string) {
   else await hit(key, wrongPasswords, window);
   return { wait: 0, good };
 }
-async function startSession(
-  req: Request,
-  profile: Row | Omit<Row, 'salt' | 'password_hash'>,
-  seconds = sessionSeconds,
-) {
+async function startSession(req: Request, profile: Row | Omit<Row, 'salt' | 'password_hash'>, tv = false) {
+  const seconds = tv ? tvSessionSeconds : sessionSeconds;
   const session = crypto.randomUUID();
   await env.DB.batch([
     env.DB.prepare('DELETE FROM profile_sessions WHERE expires<=? OR token=?').bind(
       Date.now(),
       await hashToken(token(req)),
     ),
-    env.DB.prepare('INSERT INTO profile_sessions VALUES(?,?,?)').bind(
+    env.DB.prepare('INSERT INTO profile_sessions (token, profile_id, expires, tv) VALUES(?,?,?,?)').bind(
       await hashToken(session),
       profile.id,
       Date.now() + seconds * 1000,
+      tv ? 1 : 0,
     ),
   ]);
   return reply({ profile: publicProfile(profile) }, 200, {
@@ -147,7 +145,7 @@ async function pair(req: Request, data: Record<string, unknown>) {
     const profile = await env.DB.prepare('SELECT id,name,birthday,avatar FROM profiles WHERE id=?')
       .bind(taken.profileId)
       .first<Omit<Row, 'salt' | 'password_hash'>>();
-    if (profile) return startSession(req, profile, tvSessionSeconds);
+    if (profile) return startSession(req, profile, true);
   }
   const waiting = await env.DB.prepare('SELECT 1 FROM device_pairings WHERE secret=? AND expires>?')
     .bind(secret, now)
@@ -213,11 +211,12 @@ export async function POST(req: Request) {
         await passwordHash(data.newPassword as string, salt),
         who.id,
       ),
-      // Other devices must sign in again with the new password.
+      // Other devices must sign in again with the new password, and codes approved before it no longer sign a TV in.
       env.DB.prepare('DELETE FROM profile_sessions WHERE profile_id=? AND token<>?').bind(
         who.id,
         await hashToken(token(req)),
       ),
+      env.DB.prepare('DELETE FROM device_pairings WHERE profile_id=?').bind(who.id),
     ]);
     return reply({ profile: publicProfile(who) });
   }

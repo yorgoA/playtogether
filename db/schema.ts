@@ -29,6 +29,8 @@ export const profileSessions = sqliteTable(
       .notNull()
       .references(() => profiles.id),
     expires: integer('expires').notNull(),
+    // A TV signed in from a phone. It is a shared screen, so it is told less than the owner's own devices.
+    tv: integer('tv', { mode: 'boolean' }).notNull().default(false),
   },
   (t) => [index('profile_sessions_expires_idx').on(t.expires)],
 );

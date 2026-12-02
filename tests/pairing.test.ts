@@ -115,6 +115,30 @@ describe('signing a TV in from a phone', () => {
     expect((await claim(second.cookie)).status).toBe(410);
   });
 
+  it('drops a code approved but not claimed yet when the password changes', async () => {
+    const sam = await phone();
+    const screen = await tv();
+    await approve(screen.code, sam);
+    const changed = await send(
+      { action: 'changePassword', password: 'correct horse', newPassword: 'another horse' },
+      { cookie: sam },
+    );
+    expect(changed.status).toBe(200);
+    expect(sqlite.prepare('SELECT * FROM device_pairings').all()).toEqual([]);
+    expect((await claim(screen.cookie)).status).toBe(410);
+  });
+
+  it("marks the sessions it starts as a TV's, and only those", async () => {
+    const sam = await phone();
+    const screen = await tv();
+    await approve(screen.code, sam);
+    await claim(screen.cookie);
+    expect(sqlite.prepare('SELECT tv FROM profile_sessions ORDER BY expires').all()).toEqual([
+      { tv: 0 },
+      { tv: 1 },
+    ]);
+  });
+
   it('drops approved codes with the account', async () => {
     const sam = await phone();
     const screen = await tv();
