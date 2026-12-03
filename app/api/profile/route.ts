@@ -1,4 +1,5 @@
 import { env } from 'cloudflare:workers';
+import { profileAvatars } from '@/lib/contract/profile';
 import {
   client,
   current,
@@ -7,8 +8,8 @@ import {
   hashToken,
   hit,
   minute,
+  ownProfile,
   passwordHash,
-  publicProfile,
   readJson,
   reply,
   sameHash,
@@ -26,13 +27,15 @@ type Row = {
   password_hash: string;
 };
 const sessionSeconds = 86400;
-const avatars = ['🦊', '🐼', '🐙', '🦉'];
+const avatars: readonly string[] = profileAvatars;
 // Wrong passwords allowed for one name, and requests from one address, in 15 minutes.
 const wrongPasswords = 5;
 const perAddress = 30;
 const window = 15 * minute;
 // New profiles from one address in an hour. Everyone on one Wi-Fi shares an address.
 const registrations = 20;
+// Name and avatar changes for one profile in an hour.
+const edits = 20;
 
 const tooMany = (seconds: number) =>
   reply({ error: 'Too many attempts. Try again later.' }, 429, {
@@ -41,6 +44,10 @@ const tooMany = (seconds: number) =>
 const signedOut = (req: Request) => ({ 'Set-Cookie': sessionCookie(req, '', 0) });
 const validPassword = (value: unknown): value is string =>
   typeof value === 'string' && value.length >= 8 && value.length <= 128;
+const cleanName = (value: unknown) => {
+  const name = typeof value === 'string' ? value.trim() : '';
+  return name.length <= 32 ? name : '';
+};
 
 // Checks a password, counting wrong guesses per name. An unknown name costs the same time as a wrong password.
 async function guess(row: Row | null, password: string, key: string) {
@@ -66,13 +73,13 @@ async function startSession(req: Request, profile: Row | Omit<Row, 'salt' | 'pas
       Date.now() + sessionSeconds * 1000,
     ),
   ]);
-  return reply({ profile: publicProfile(profile) }, 200, {
+  return reply({ profile: ownProfile(profile) }, 200, {
     'Set-Cookie': sessionCookie(req, session, sessionSeconds),
   });
 }
 
 export async function GET(req: Request) {
-  return reply({ profile: publicProfile(await current(req)) });
+  return reply({ profile: ownProfile(await current(req)) });
 }
 export async function POST(req: Request) {
   if (!sameOrigin(req)) return reply({ error: 'Request not allowed.' }, 403);
@@ -126,11 +133,34 @@ export async function POST(req: Request) {
         await hashToken(token(req)),
       ),
     ]);
-    return reply({ profile: publicProfile(who) });
+    return reply({ profile: ownProfile(who) });
   }
 
-  const name = typeof data.name === 'string' ? data.name.trim() : '';
-  if (!name || name.length > 32 || !validPassword(data.password))
+  // The signed-in profile's own name and avatar. Rooms keep the name and avatar a player joined with.
+  if (data.action === 'rename' || data.action === 'avatar') {
+    const who = await current(req);
+    if (!who) return reply({ error: 'Sign in first.' }, 401);
+    const name = cleanName(data.name);
+    if (data.action === 'rename' && !name) return reply({ error: 'Use a name of 1–32 characters.' }, 400);
+    if (data.action === 'avatar' && !avatars.includes(String(data.avatar)))
+      return reply({ error: 'Pick one of the avatars.' }, 400);
+    const limit = await hit('edit:profile:' + who.id, edits, 60 * minute);
+    if (!limit.allowed) return tooMany(limit.retryAfter);
+    if (data.action === 'avatar') {
+      const avatar = String(data.avatar);
+      await env.DB.prepare('UPDATE profiles SET avatar=? WHERE id=?').bind(avatar, who.id).run();
+      return reply({ profile: ownProfile({ ...who, avatar }) });
+    }
+    // Names are unique ignoring case, so a rename can only fail on someone else's name.
+    const result = await env.DB.prepare('UPDATE OR IGNORE profiles SET name=? WHERE id=?')
+      .bind(name, who.id)
+      .run();
+    if (!result.meta.changes) return reply({ error: 'That profile name is taken.' }, 409);
+    return reply({ profile: ownProfile({ ...who, name }) });
+  }
+
+  const name = cleanName(data.name);
+  if (!name || !validPassword(data.password))
     return reply({ error: 'Use a name and a password of 8–128 characters.' }, 400);
   if (data.action !== 'register' && data.action !== 'login') return reply({ error: 'Unknown action.' }, 400);
 
