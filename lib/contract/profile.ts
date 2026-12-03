@@ -36,8 +36,9 @@ export const PublicProfile = z
   .object({ id: z.string(), name: z.string(), avatar: z.string(), adult: z.boolean() })
   .strict();
 export type PublicProfile = z.infer<typeof PublicProfile>;
-// The signed-in profile seen by its owner, who also gets their birth date, read-only.
-export const OwnProfile = PublicProfile.extend({ birthday: z.string().regex(/^\d{4}-\d\d-\d\d$/) }).strict();
+// The signed-in profile seen by its owner, who also gets their birth date, read-only. A TV signed in from a phone
+// is a shared screen, so it never gets the birth date.
+export const OwnProfile = PublicProfile.extend({ birthday: z.string().regex(/^\d{4}-\d\d-\d\d$/).optional() }).strict();
 export type OwnProfile = z.infer<typeof OwnProfile>;
 
 // 200 for GET and POST /api/profile, to the signed-in owner only. `profile` is null when nobody is signed in.

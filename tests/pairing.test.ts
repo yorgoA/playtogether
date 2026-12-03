@@ -68,6 +68,30 @@ describe('signing a TV in from a phone', () => {
     expect((await claim(screen.cookie)).status).toBe(410);
   });
 
+  it('never gives a TV the birth date, which the phones still get', async () => {
+    const sam = await phone();
+    const screen = await tv();
+    const approved = ProfileResponse.parse(await json(await approve(screen.code, sam))).profile;
+    expect(approved).toMatchObject({ name: 'Sam', birthday: '1990-05-17' });
+    const claimed = await claim(screen.cookie);
+    const theTv = cookieFrom(claimed);
+    const replies = [
+      await json(claimed),
+      await json(await whoAmI(get('/api/profile', { cookie: theTv }))),
+      await json(await send({ action: 'avatar', avatar: '🐸' }, { cookie: theTv })),
+      await json(await send({ action: 'rename', name: 'Sammy' }, { cookie: theTv })),
+      // A TV signed in may approve another TV's code too.
+      await json(await approve((await tv()).code, theTv)),
+    ];
+    for (const reply of replies) {
+      expect(ProfileResponse.parse(reply).profile).toMatchObject({ adult: true });
+      expect(JSON.stringify(reply)).not.toMatch(/1990|birthday/);
+    }
+    expect((await json(await whoAmI(get('/api/profile', { cookie: sam })))).profile.birthday).toBe(
+      '1990-05-17',
+    );
+  });
+
   it('tells the TV whether its profile is an adult', async () => {
     const screen = await tv();
     await approve(screen.code, await phone('Kid', '2015-01-01'));
