@@ -24,9 +24,14 @@ function play(b: Island, r: SettlersRoom, playerId: string, command: Record<stri
   r.botAt = now + botPauseMs;
 }
 
-// Bots and stand-ins for players who dropped out, one move at a time.
-const botsWithMoves = (b: Island, r: SettlersRoom) =>
-  r.players.filter((p) => (p.bot || p.standIn) && botMove(b, p.id));
+// Bots, and stand-ins for players who dropped out: the first one with a move, and that move.
+function nextBotMove(b: Island, r: SettlersRoom) {
+  for (const p of r.players) {
+    const move = p.bot || p.standIn ? botMove(b, p.id) : null;
+    if (move) return { id: p.id, move };
+  }
+  return null;
+}
 
 // What a screen sees of the board: its own hand and development cards, and only how many the others hold.
 function islandView(board: Island, viewer?: string) {
@@ -64,12 +69,11 @@ export const settlersModule: GameModule<Island, ReturnType<typeof islandView>, S
     return startIsland(players);
   },
   move: (b, playerId, command, ctx, r) => play(b, r, playerId, command, ctx.now),
-  wake: (b, r) => (botsWithMoves(b, r).length ? (r.botAt ?? 0) : 0),
+  wake: (b, r) => (nextBotMove(b, r) ? (r.botAt ?? 0) : 0),
   idle(b, ctx: MatchContext, r) {
-    if (ctx.now < (r.botAt ?? 0)) return false;
-    const bot = botsWithMoves(b, r)[0];
-    if (!bot) return false;
-    play(b, r, bot.id, { ...botMove(b, bot.id)!, revision: b.revision }, ctx.now);
+    const next = ctx.now < (r.botAt ?? 0) ? null : nextBotMove(b, r);
+    if (!next) return false;
+    play(b, r, next.id, { ...next.move, revision: b.revision }, ctx.now);
     return true;
   },
   // Nobody is removed during a match: the host lets a bot take over the seat instead.
