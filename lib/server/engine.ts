@@ -41,6 +41,10 @@ export type GameModule<S, V, R extends MatchRoom = MatchRoom> = {
   wake?(state: S, r: R): number | number[];
   // What the game does at that moment. Returns whether the match changed.
   tick?(state: S, ctx: MatchContext, r: R): boolean;
+  // A move the game makes by itself between commands, such as an Island Settlers bot's. It runs when the room
+  // wakes or a screen refreshes, never just before a player's command, which a bot moving first would refuse.
+  // Returns whether the match changed.
+  idle?(state: S, ctx: MatchContext, r: R): boolean;
   // Moves the game's own clocks on by `ms` when a paused match resumes at `ctx.now`.
   resume?(state: S, ms: number, ctx: MatchContext, r: R): void;
   // A command only the host screen may send, such as turning the next card.
@@ -112,6 +116,7 @@ export function hostMatch<S, V, R extends MatchRoom>(
 
 function active<S, V, R extends MatchRoom>(m: GameModule<S, V, R>, r: R) {
   const state = matchOf(m, r);
+  if (state && r.phase === 'paused') throw new GameError('The game is paused.', 409);
   if (!state || r.phase !== 'playing') throw new GameError(games[m.game].name + ' is not active.', 409);
   return state;
 }
@@ -157,6 +162,13 @@ export function tickMatch<S, V, R extends MatchRoom>(m: GameModule<S, V, R>, r: 
   if (!m.turnMs || !m.timeout || ctx.now < r.deadline) return false;
   m.timeout(state, ctx);
   settle(m, r, state, ctx.now, true);
+  return true;
+}
+
+export function idleMatch<S, V, R extends MatchRoom>(m: GameModule<S, V, R>, r: R, ctx: MatchContext) {
+  const state = matchOf(m, r);
+  if (!state || r.phase !== 'playing' || !m.idle?.(state, ctx, r)) return false;
+  settle(m, r, state, ctx.now, false);
   return true;
 }
 
