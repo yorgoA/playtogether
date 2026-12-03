@@ -14,6 +14,7 @@ import {
   leaveMatch,
   matchWakes,
   hostMatch,
+  idleMatch,
   playMatch,
   playsWith,
   resumeMatch,
@@ -24,9 +25,8 @@ import {
 } from './engine';
 import { activeModule, moduleForAction, moduleForGame, moduleForHostAction, modules } from './modules';
 import { totalRounds } from './rounds';
-import { bankLeft, islandMove, startIsland, totalPoints } from './island';
-import { active, goal, handSize, pointsFor, resources, type Island } from '../island/board';
-import { botMove } from './island-bot';
+import type { Island } from '../island/board';
+import { settlersModule } from './settlers';
 type Player = {
   bot?: boolean;
   difficulty?: Difficulty;
@@ -122,30 +122,6 @@ export function newRoom(code: string, body: Command): Room {
     pausedAt: 0,
   };
 }
-function playIsland(r: Room, p: Player, command: Command, now: number) {
-  const board = r.island!;
-  islandMove(board, p.id, p.name, command);
-  // One move can change several scores, such as taking the longest road from someone.
-  for (const player of r.players) player.score = pointsFor(board, player.id);
-  if (totalPoints(board, active(board)) >= goal) {
-    r.phase = 'results';
-    for (const player of r.players) player.score = totalPoints(board, player.id);
-  }
-  r.botAt = now + 1150;
-}
-function advanceBots(r: Room, now: number) {
-  const board = r.island;
-  if (!board || r.phase !== 'playing' || now < (r.botAt ?? 0)) return false;
-  for (const p of r.players) {
-    if (!p.bot && !p.standIn) continue;
-    const move = botMove(board, p.id);
-    if (move) {
-      playIsland(r, p, { ...move, revision: board.revision }, now);
-      return true;
-    }
-  }
-  return false;
-}
 // How long a room lives after its last change.
 export const roomTtlMs = 24 * 60 * 60 * 1000;
 // Whether a token opens this room: the host's, or a player's.
@@ -165,22 +141,24 @@ export function stillHere(r: Room, tokens: string[], now: number) {
 // Moves the room on to `now` with no player acting: deadlines, bots and races. Returns whether it changed.
 export function tick(r: Room, now: number) {
   const moved = advance(r, now);
-  return advanceBots(r, now) || moved;
+  return idle(r, now) || moved;
 }
 // The next moment `tick` would change the room by itself, or null when only a player can move it on.
 export function nextWake(r: Room, now: number): number | null {
-  if (r.phase !== 'playing') return null;
   const engine = activeModule(r);
-  const board = r.island;
-  const islandBots = board && r.players.some((p) => (p.bot || p.standIn) && botMove(board, p.id));
-  const times = engine ? matchWakes(engine, r, context(r, now)) : [islandBots ? (r.botAt ?? 0) : 0];
+  if (r.phase !== 'playing' || !engine) return null;
   // Anything already due was handled by the tick that came before.
-  const due = times.filter((t) => t > now);
+  const due = matchWakes(engine, r, context(r, now)).filter((t) => t > now);
   return due.length ? Math.min(...due) : null;
 }
 function advance(r: Room, now: number) {
   const engine = activeModule(r);
   return engine ? tickMatch(engine, r, context(r, now)) : false;
+}
+// What the game does by itself between commands: on a wake or a screen's refresh, never before a command.
+function idle(r: Room, now: number) {
+  const engine = activeModule(r);
+  return engine ? idleMatch(engine, r, context(r, now)) : false;
 }
 function lobby(r: Room) {
   r.revealing = false;
@@ -190,7 +168,6 @@ function lobby(r: Room) {
   delete r.contenders;
   r.deadline = 0;
   r.signalAt = 0;
-  delete r.island;
   for (const m of modules) clearMatch(m, r);
   r.players.forEach((p) => {
     p.answered = false;
@@ -246,20 +223,7 @@ function start(r: Room, now: number, questions: Question[]) {
   lobby(r);
   r.phase = 'playing';
   const engine = moduleForGame(r.game);
-  if (engine) {
-    startMatch(engine, r, { ...context(r, now), questions });
-    return;
-  }
-  if (r.game === 'settlers') {
-    const used = new Set<string>();
-    for (const p of r.players) {
-      if (used.has(p.color.toLowerCase()))
-        p.color = ['#bc96ff', '#ffae65', '#69dafa', '#c3f76a'].find((c) => !used.has(c))!;
-      used.add(p.color.toLowerCase());
-    }
-    r.botAt = now + 1150;
-    r.island = startIsland(r.players.map((p) => p.id));
-  }
+  if (engine) startMatch(engine, r, { ...context(r, now), questions });
 }
 function textField(value: unknown, max: number, label: string): string {
   if (typeof value !== 'string' || !value.trim() || value.trim().length > max)
@@ -348,7 +312,7 @@ export function mutate(
     player.standIn = undefined;
     dirty = true;
   }
-  if (action === 'view') return { dirty: advanceBots(r, now) || dirty, extras };
+  if (action === 'view') return { dirty: idle(r, now) || dirty, extras };
   if (r.phase === 'ended') throw new GameError('The host has ended this room.', 410);
   const engine = moduleForAction(action);
   if (action === 'cheer' && player) {
@@ -364,10 +328,6 @@ export function mutate(
     if (r.phase !== 'lobby' || typeof command.ready !== 'boolean')
       throw new GameError('Ready status can be set in the lobby.');
     player.ready = command.ready;
-  } else if (action === 'island' && player) {
-    if (!r.island || r.phase !== 'playing')
-      throw new GameError(r.phase === 'paused' ? 'The game is paused.' : 'The match is not active.', 409);
-    playIsland(r, player, command, now);
   } else if (engine && player) {
     playMatch(engine, r, player.id, command, context(r, now));
   } else if (action === 'input' && player) {
@@ -480,21 +440,6 @@ export function mutate(
 export function snapshot(r: Room, now: number, token = ''): RoomSnapshot {
   const viewer = r.players.find((p) => p.token === token);
   const host = !!token && token === r.hostToken;
-  const board = r.island;
-  const island = board
-    ? (({ hands, deck, dev, ...publicBoard }) => ({
-        ...publicBoard,
-        hand: viewer ? hands[viewer.id] : undefined,
-        // An offer saved before offers could hold several cards.
-        offer: typeof publicBoard.offer?.give === 'string' ? null : publicBoard.offer,
-        bankEmpty: resources.filter((k) => !bankLeft(board)[k]),
-        // How many cards everyone holds is public; which ones is not.
-        handSizes: Object.fromEntries(Object.entries(hands).map(([id, hand]) => [id, handSize(hand)])),
-        devHand: viewer && (dev?.[viewer.id] ?? []),
-        devSizes: Object.fromEntries(Object.keys(hands).map((id) => [id, dev?.[id]?.length ?? 0])),
-        deckLeft: deck?.length ?? 0,
-      }))(board)
-    : undefined;
   const clock = r.phase === 'paused' ? r.pausedAt : now;
   const signalAt = r.signalAt && clock >= r.signalAt - signalLeadMs ? r.signalAt : null;
   const who = { id: viewer?.id, host, clock };
@@ -503,7 +448,7 @@ export function snapshot(r: Room, now: number, token = ''): RoomSnapshot {
   // Who shot when stays secret until the smoke clears.
   const shotsShown = !r.duel || !!r.revealing;
   return {
-    island,
+    island: viewMatch(settlersModule, r, who),
     pyramid: viewMatch(pyramidModule, r, who),
     kings: viewMatch(kingsModule, r, who),
     storm: viewMatch(stormModule, r, who),

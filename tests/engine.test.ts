@@ -176,6 +176,8 @@ describe('Game engine', () => {
   it('refuses moves when no match is running', () => {
     const { room } = setup();
     room.phase = 'paused';
+    expect(() => playMatch(counting, room, 'a', {}, at())).toThrow('The game is paused.');
+    room.phase = 'results';
     expect(() => playMatch(counting, room, 'a', {}, at())).toThrow('Quiz Volt is not active.');
     delete room.count;
     room.phase = 'playing';
