@@ -218,6 +218,7 @@ export const duelModule: GameModule<Duel, DuelView, DuelRoom> = {
   game: 'reaction',
   action: 'input',
   key: 'duel',
+  ownClock: true,
   start(_players, ctx, r) {
     startDuel(r, ctx.now);
     return r.duel!;

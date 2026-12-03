@@ -28,6 +28,8 @@ export type GameModule<S, V, R extends MatchRoom = MatchRoom> = {
   turnMs?: number;
   // Copies `score` to the players after every move, for games whose screens show it during the match.
   liveScores?: boolean;
+  // The game keeps the room's `started` and `deadline` itself, so moves leave them alone.
+  ownClock?: boolean;
   start(players: string[], ctx: MatchContext, r: R): S;
   move(state: S, playerId: string, command: Command, ctx: MatchContext, r: R): void;
   // The moments the game acts by itself, outside any turn clock, such as the end of a race. 0 when none is due.
@@ -207,7 +209,7 @@ function settle<S, V, R extends MatchRoom>(
   now: number,
   restart: boolean,
 ) {
-  if (restart) {
+  if (restart && !m.ownClock) {
     r.started = now;
     if (m.turnMs) r.deadline = now + m.turnMs;
   }

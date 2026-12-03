@@ -94,6 +94,29 @@ describe('Game engine', () => {
     expect(tickMatch(untimed, room, at(T0 + 99_000))).toBe(false);
   });
 
+  it('lets a game that keeps its own clock set it at the start, and leaves it alone on every move', () => {
+    const timed: typeof counting = {
+      ...counting,
+      turnMs: undefined,
+      ownClock: true,
+      start(players, ctx, r) {
+        r.started = ctx.now - 500;
+        r.deadline = ctx.now + 7_000;
+        return counting.start(players, ctx, r);
+      },
+    };
+    const room: MatchRoom & { count?: Count } = {
+      phase: 'playing',
+      started: 0,
+      deadline: 0,
+      players: ['a', 'b', 'c'].map((id) => ({ id, score: 0 })),
+    };
+    startMatch(timed, room, at());
+    expect(room).toMatchObject({ started: T0 - 500, deadline: T0 + 7_000 });
+    playMatch(timed, room, 'a', {}, at(T0 + 4000));
+    expect(room).toMatchObject({ started: T0 - 500, deadline: T0 + 7_000 });
+  });
+
   it("plays a bot's turn once it has waited a moment, and never a human's", () => {
     const { room, s } = setup();
     const bots = { b: 'hard' as const };
