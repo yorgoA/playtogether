@@ -1,14 +1,4 @@
-import {
-  advanceDuel,
-  bangWhenAllShot,
-  duelBots,
-  duelView,
-  duelWakes,
-  leaveDuel,
-  rearm,
-  startDuel,
-  type Duel,
-} from './duel';
+import { duelModule, type Duel } from './duel';
 import { roundChoices } from '../quiz/rounds';
 import { GameError, games, type Game } from './games';
 import {
@@ -35,6 +25,7 @@ import {
   matchWakes,
   hostMatch,
   playMatch,
+  playsWith,
   resumeMatch,
   startMatch,
   tickMatch,
@@ -112,10 +103,6 @@ const signalLeadMs = 1800;
 // How long a reaction stays on the TV, and how often one phone can send one.
 const cheerMs = 4000;
 const cheerGapMs = 700;
-// Nobody reacts faster than this, so a quicker tap was a guess.
-const fastestReactionMs = 80;
-// Most of a late tap's delay we accept as network time: enough to lose a message twice on a slow phone.
-const networkAllowanceMs = 3000;
 function gameId(value: unknown): Game {
   const game = gameIds.find((id) => id === value);
   if (game) return game;
@@ -198,12 +185,7 @@ export function nextWake(r: Room, now: number): number | null {
   const islandBots = board && r.players.some((p) => (p.bot || p.standIn) && botMove(board, p.id));
   const times = engine
     ? matchWakes(engine, r, context(r, now))
-    : [
-        r.quiz || r.duel ? r.deadline : 0,
-        ...(r.quiz ? quizWakes(r) : []),
-        ...(r.duel ? duelWakes(r) : []),
-        islandBots ? (r.botAt ?? 0) : 0,
-      ];
+    : [r.quiz ? r.deadline : 0, ...(r.quiz ? quizWakes(r) : []), islandBots ? (r.botAt ?? 0) : 0];
   // Anything already due was handled by the tick that came before.
   const due = times.filter((t) => t > now);
   return due.length ? Math.min(...due) : null;
@@ -219,15 +201,7 @@ function advance(r: Room, now: number) {
     hurryQuiz(r, (p) => connected(p as Player, now), now);
     acted = true;
   }
-  if (r.duel && duelBots(r, bots, now)) {
-    bangWhenAllShot(r, now);
-    acted = true;
-  }
-  const moved = r.quiz
-    ? advanceQuiz(r, (p) => connected(p as Player, now), now)
-    : r.duel
-      ? advanceDuel(r, now)
-      : false;
+  const moved = r.quiz ? advanceQuiz(r, (p) => connected(p as Player, now), now) : false;
   if (moved === 'over') {
     // A quiz needs a spare question for the extra round. Rooms from before tie-breaks have none.
     if (addTiebreak(r, !r.quiz || !!r.quiz.rounds[r.round])) return advance(r, now);
@@ -246,7 +220,6 @@ function lobby(r: Room) {
   r.deadline = 0;
   r.signalAt = 0;
   delete r.quiz;
-  delete r.duel;
   delete r.island;
   for (const m of modules) clearMatch(m, r);
   r.players.forEach((p) => {
@@ -261,14 +234,6 @@ function clearStandIns(r: Room) {
   r.players.forEach((p) => {
     p.standIn = undefined;
   });
-}
-function reactionTime(command: Command, now: number, signal: number): number | null {
-  const elapsed = now - signal;
-  if (command.early === true || elapsed < 0) return null;
-  const reported = command.reactionMs;
-  if (typeof reported !== 'number' || !Number.isFinite(reported)) throw new GameError('Invalid reaction.');
-  const ms = Math.round(Math.max(reported, elapsed - networkAllowanceMs));
-  return ms < fastestReactionMs ? null : ms;
 }
 function removePlayer(r: Room, p: Player, now: number) {
   r.players = r.players.filter((other) => p !== other);
@@ -303,10 +268,7 @@ function removePlayer(r: Room, p: Player, now: number) {
     leaveMatch(engine, r, p.id, context(r, at));
     return;
   }
-  if (r.duel) {
-    leaveDuel(r, p.id, at);
-    if (r.players.length < 2) r.phase = 'results';
-  } else if (r.quiz) hurryQuiz(r, (other) => connected(other as Player, at), at);
+  if (r.quiz) hurryQuiz(r, (other) => connected(other as Player, at), at);
 }
 function start(r: Room, now: number, questions: Question[]) {
   const { name, minPlayers, maxPlayers } = games[r.game];
@@ -323,7 +285,6 @@ function start(r: Room, now: number, questions: Question[]) {
     return;
   }
   if (r.game === 'quiz') startQuiz(r, questions, now);
-  if (r.game === 'reaction') startDuel(r, now);
   if (r.game === 'settlers') {
     const used = new Set<string>();
     for (const p of r.players) {
@@ -450,18 +411,11 @@ export function mutate(
     if (r.game === 'pyramid') throw new GameError('Use the Pyramid controls.');
     if (r.game === 'kings') throw new GameError('Use the Kings Cup controls.');
     if (r.phase !== 'playing' || command.round !== r.round) throw new GameError('This round is closed.', 409);
-    if (r.quiz) {
+    const own = moduleForGame(r.game);
+    if (own && playsWith(own, action)) playMatch(own, r, player.id, command, context(r, now));
+    else if (r.quiz) {
       answerQuiz(r, player, command, now);
       hurryQuiz(r, (p) => connected(p as Player, now), now);
-    } else if (r.duel) {
-      if (r.revealing || command.draw !== r.duel.draw) throw new GameError('This draw is over.', 409);
-      if (!r.duel.alive.includes(player.id)) throw new GameError('You are out of this round.', 409);
-      if (player.answered) return { dirty, extras };
-      const ms = reactionTime(command, now, r.signalAt);
-      if (ms === null) player.early = true;
-      else player.reactionMs = ms;
-      player.answered = true;
-      bangWhenAllShot(r, now);
     }
   } else if (action === 'quizPower' && player) {
     if (!r.quiz || r.phase !== 'playing') throw new GameError('The quiz is not active.', 409);
@@ -531,10 +485,8 @@ export function mutate(
         if (r.signalAt) r.signalAt += delta;
         if (r.quiz)
           for (const pick of Object.values(r.quiz.picks)) if (r.quiz.stage === 'question') pick.at += delta;
-        // A fresh signal keeps resuming from giving away the moment.
-        if (r.duel) rearm(r, now);
         const engine = activeModule(r);
-        if (engine) resumeMatch(engine, r, delta);
+        if (engine) resumeMatch(engine, r, delta, context(r, now));
         r.phase = 'playing';
         break;
       }
@@ -602,7 +554,7 @@ export function snapshot(r: Room, now: number, token = ''): RoomSnapshot {
     kings: viewMatch(kingsModule, r, { id: viewer?.id, host }),
     storm: viewMatch(stormModule, r, { id: viewer?.id, host }),
     quiz: quiz?.view,
-    duel: r.duel ? duelView(r.duel) : undefined,
+    duel: viewMatch(duelModule, r, { id: viewer?.id, host }),
     code: r.code,
     game: r.game,
     phase: r.phase,
