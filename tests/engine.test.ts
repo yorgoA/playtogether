@@ -247,7 +247,7 @@ describe('Game engine clocks of its own', () => {
     startMatch(fuse, room, at());
     expect(matchWakes(fuse, room, at())).toContain(T0 + 3000);
     expect(tickMatch(fuse, room, at(T0 + 2999))).toBe(false);
-    resumeMatch(fuse, room, 1000);
+    resumeMatch(fuse, room, 1000, at(T0 + 2999));
     expect(tickMatch(fuse, room, at(T0 + 3999))).toBe(false);
     expect(tickMatch(fuse, room, at(T0 + 4000))).toBe(true);
     expect(room.phase).toBe('results');
