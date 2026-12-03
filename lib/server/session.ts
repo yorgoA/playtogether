@@ -73,6 +73,8 @@ export type Room = {
   kings?: Kings;
   storm?: Storm;
   revealing?: boolean;
+  // The match ended because players left or were removed, not by playing it out.
+  endedEarly?: boolean;
   started: number;
   deadline: number;
   signalAt: number;
@@ -162,6 +164,7 @@ function idle(r: Room, now: number) {
 }
 function lobby(r: Room) {
   r.revealing = false;
+  delete r.endedEarly;
   r.phase = 'lobby';
   r.round = 0;
   delete r.tiebreaks;
@@ -183,6 +186,11 @@ function clearStandIns(r: Room) {
   });
 }
 function removePlayer(r: Room, p: Player, now: number) {
+  const before = r.phase;
+  dropPlayer(r, p, now);
+  if (before !== 'results' && r.phase === 'results') r.endedEarly = true;
+}
+function dropPlayer(r: Room, p: Player, now: number) {
   r.players = r.players.filter((other) => p !== other);
   if (r.phase !== 'playing' && r.phase !== 'paused') return;
   if (!r.players.length) {

@@ -11,6 +11,7 @@ import {
   CreateRoomResponse,
   ErrorResponse,
   ProfileRequest,
+  ProgressRequest,
   ProfileResponse,
   RoomCommand,
   RoomResponse,
@@ -84,6 +85,8 @@ describe('what the screens send is accepted', () => {
     { action: 'rename', name: 'Max' },
     { action: 'avatar', avatar: '🐸' },
   ])('profile request %j', (body) => fits(ProfileRequest, body));
+  it('favourite request', () =>
+    fits(ProgressRequest, { action: 'favourite', game: 'quiz', favourite: true }));
 });
 
 describe('malformed requests are refused with the field named', () => {
