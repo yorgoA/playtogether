@@ -1,5 +1,6 @@
 import type { Difficulty } from '../contract';
 import { GameError, games, type Game } from './games';
+import type { Question } from './trivia';
 
 type Command = Record<string, unknown>;
 
@@ -10,7 +11,11 @@ export type MatchContext = {
   connected: string[];
   // The bots at the table, and how well each one plays.
   bots: Record<string, Difficulty>;
+  // The questions a quiz starting now can ask, fetched before the room is read.
+  questions?: Question[];
 };
+// Who looks at the match, and when: `clock` is the pause while the match is paused.
+export type Viewer = { id?: string; host: boolean; clock: number };
 // How long a bot waits into its turn, so the table can follow what it plays.
 export const botDelayMs = 1500;
 
@@ -50,7 +55,7 @@ export type GameModule<S, V, R extends MatchRoom = MatchRoom> = {
   over(state: S): boolean;
   score(state: S, playerId: string, r: R): number;
   // Hidden cards stay hidden: a player sees their own, the host screen sees none.
-  view(state: S, viewer: { id?: string; host: boolean }): V;
+  view(state: S, viewer: Viewer, r: R): V;
 };
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AnyModule = GameModule<any, unknown, any>;
@@ -185,13 +190,9 @@ export function clearMatch<S, V, R extends MatchRoom>(m: GameModule<S, V, R>, r:
   delete slot(r)[m.key];
 }
 
-export function viewMatch<S, V, R extends MatchRoom>(
-  m: GameModule<S, V, R>,
-  r: R,
-  viewer: { id?: string; host: boolean },
-) {
+export function viewMatch<S, V, R extends MatchRoom>(m: GameModule<S, V, R>, r: R, viewer: Viewer) {
   const state = matchOf(m, r);
-  return state === undefined ? undefined : m.view(state, viewer);
+  return state === undefined ? undefined : m.view(state, viewer, r);
 }
 
 // Ends the match now, with the scores as they stand.

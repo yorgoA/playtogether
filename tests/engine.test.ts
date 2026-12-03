@@ -180,14 +180,14 @@ describe('Game engine', () => {
     delete room.count;
     room.phase = 'playing';
     expect(() => playMatch(counting, room, 'a', {}, at())).toThrow('is not active');
-    expect(viewMatch(counting, room, { host: true })).toBeUndefined();
+    expect(viewMatch(counting, room, { host: true, clock: T0 })).toBeUndefined();
   });
 
   it('shows each viewer only what the game lets them see', () => {
     const { room } = setup();
     playMatch(counting, room, 'a', {}, at());
-    expect(viewMatch(counting, room, { id: 'a', host: false })).toEqual({ turn: 'b', mine: 1 });
-    expect(viewMatch(counting, room, { host: true })).toEqual({ turn: 'b', mine: undefined });
+    expect(viewMatch(counting, room, { id: 'a', host: false, clock: T0 })).toEqual({ turn: 'b', mine: 1 });
+    expect(viewMatch(counting, room, { host: true, clock: T0 })).toEqual({ turn: 'b', mine: undefined });
   });
 });
 
