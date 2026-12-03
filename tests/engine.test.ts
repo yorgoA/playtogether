@@ -94,6 +94,29 @@ describe('Game engine', () => {
     expect(tickMatch(untimed, room, at(T0 + 99_000))).toBe(false);
   });
 
+  it('lets a game that keeps its own clock set it at the start, and leaves it alone on every move', () => {
+    const timed: typeof counting = {
+      ...counting,
+      turnMs: undefined,
+      ownClock: true,
+      start(players, ctx, r) {
+        r.started = ctx.now - 500;
+        r.deadline = ctx.now + 7_000;
+        return counting.start(players, ctx, r);
+      },
+    };
+    const room: MatchRoom & { count?: Count } = {
+      phase: 'playing',
+      started: 0,
+      deadline: 0,
+      players: ['a', 'b', 'c'].map((id) => ({ id, score: 0 })),
+    };
+    startMatch(timed, room, at());
+    expect(room).toMatchObject({ started: T0 - 500, deadline: T0 + 7_000 });
+    playMatch(timed, room, 'a', {}, at(T0 + 4000));
+    expect(room).toMatchObject({ started: T0 - 500, deadline: T0 + 7_000 });
+  });
+
   it("plays a bot's turn once it has waited a moment, and never a human's", () => {
     const { room, s } = setup();
     const bots = { b: 'hard' as const };
@@ -153,18 +176,20 @@ describe('Game engine', () => {
   it('refuses moves when no match is running', () => {
     const { room } = setup();
     room.phase = 'paused';
+    expect(() => playMatch(counting, room, 'a', {}, at())).toThrow('The game is paused.');
+    room.phase = 'results';
     expect(() => playMatch(counting, room, 'a', {}, at())).toThrow('Quiz Volt is not active.');
     delete room.count;
     room.phase = 'playing';
     expect(() => playMatch(counting, room, 'a', {}, at())).toThrow('is not active');
-    expect(viewMatch(counting, room, { host: true })).toBeUndefined();
+    expect(viewMatch(counting, room, { host: true, clock: T0 })).toBeUndefined();
   });
 
   it('shows each viewer only what the game lets them see', () => {
     const { room } = setup();
     playMatch(counting, room, 'a', {}, at());
-    expect(viewMatch(counting, room, { id: 'a', host: false })).toEqual({ turn: 'b', mine: 1 });
-    expect(viewMatch(counting, room, { host: true })).toEqual({ turn: 'b', mine: undefined });
+    expect(viewMatch(counting, room, { id: 'a', host: false, clock: T0 })).toEqual({ turn: 'b', mine: 1 });
+    expect(viewMatch(counting, room, { host: true, clock: T0 })).toEqual({ turn: 'b', mine: undefined });
   });
 });
 
@@ -247,7 +272,7 @@ describe('Game engine clocks of its own', () => {
     startMatch(fuse, room, at());
     expect(matchWakes(fuse, room, at())).toContain(T0 + 3000);
     expect(tickMatch(fuse, room, at(T0 + 2999))).toBe(false);
-    resumeMatch(fuse, room, 1000);
+    resumeMatch(fuse, room, 1000, at(T0 + 2999));
     expect(tickMatch(fuse, room, at(T0 + 3999))).toBe(false);
     expect(tickMatch(fuse, room, at(T0 + 4000))).toBe(true);
     expect(room.phase).toBe('results');

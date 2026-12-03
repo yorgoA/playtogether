@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { mutate, snapshot } from '../lib/server/session';
-import { DROP, table } from './helpers';
+import { mutate, newRoom, nextWake, snapshot, tick, type Room } from '../lib/server/session';
+import { DROP, T0, table } from './helpers';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -123,5 +123,80 @@ describe('standoff', () => {
     room.players[1].lastSeen = room.started - DROP;
     host({ action: 'kick', playerId: seats[1].id }, room.signalAt + 800);
     expect(room.phase).toBe('results');
+  });
+});
+
+describe('a match saved between requests', () => {
+  it('plays to the end with a bot, a pause and a tie-break, with the room read back for every request', () => {
+    // As D1 or a Durable Object does: nothing survives a request but what the room stores.
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    let stored = JSON.stringify(newRoom('ABCD', { game: 'reaction', rounds: 2 }));
+    const room = () => JSON.parse(stored) as Room;
+    const call = (command: Record<string, unknown>, token: string, now: number) => {
+      const r = room();
+      const { extras } = mutate(r, command, token, now);
+      stored = JSON.stringify(r);
+      return extras;
+    };
+    // What a Durable Object's alarm does at the moment the room asked to wake.
+    const wake = () => {
+      const r = room();
+      const at = nextWake(r, r.started)!;
+      tick(r, at);
+      stored = JSON.stringify(r);
+      return at;
+    };
+    const host = room().hostToken;
+    const ana = call({ action: 'join', name: 'Ana' }, '', T0);
+    call({ action: 'ready', ready: true }, ana.playerToken, T0);
+    call({ action: 'addBot', difficulty: 'hard' }, host, T0);
+    call({ action: 'start' }, host, T0);
+    const bot = room().players.find((p) => p.bot)!.id;
+    // With Math.random at 0.5, the signal comes 3.5 s into each draw and the hard bot shoots 255 ms after it.
+    const shoot = (reactionMs: number) => {
+      const r = room();
+      call(
+        { action: 'input', round: r.round, draw: r.duel!.draw, reactionMs },
+        ana.playerToken,
+        r.signalAt + 300,
+      );
+    };
+    const scores = () => room().players.map((p) => p.score);
+
+    expect(room().signalAt).toBe(T0 + 3_500);
+    expect(nextWake(room(), T0)).toBe(T0 + 3_755);
+    // Round 1: the bot shoots on its own as Ana's shot arrives, and Ana is quicker.
+    shoot(200);
+    expect(room().duel).toMatchObject({ winner: ana.playerId, over: true });
+    expect(scores()).toEqual([600, 0]);
+    wake();
+    expect(room().round).toBe(2);
+
+    // Round 2, paused before the signal: resuming draws a fresh signal, and the bot keeps its plan.
+    const second = room().started;
+    call({ action: 'pause' }, host, second + 1_000);
+    call({ action: 'resume' }, host, second + 5_000);
+    expect(room().signalAt).toBe(second + 8_500);
+    shoot(300);
+    expect(room().duel).toMatchObject({ winner: bot, over: true });
+    expect(scores()).toEqual([600, 600]);
+
+    // Tied after the rounds chosen: one more round between the two.
+    wake();
+    expect(room()).toMatchObject({
+      round: 3,
+      tiebreaks: 1,
+      contenders: [ana.playerId, bot],
+      phase: 'playing',
+    });
+    shoot(200);
+    const end = wake();
+    expect(room()).toMatchObject({ phase: 'results', deadline: 0 });
+    expect(scores()).toEqual([1200, 600]);
+    expect(snapshot(room(), end, ana.playerToken).duel).toMatchObject({
+      winner: ana.playerId,
+      wins: { [ana.playerId]: 2, [bot]: 1 },
+    });
+    expect(nextWake(room(), end)).toBeNull();
   });
 });

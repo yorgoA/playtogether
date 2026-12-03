@@ -1,7 +1,18 @@
 import { DurableObject } from 'cloudflare:workers';
+import { award, ended } from './achievements';
 import { LiveHello } from '../contract';
 import { GameError } from './games';
-import { knows, mutate, nextWake, roomTtlMs, snapshot, stillHere, tick, type Room } from './session';
+import {
+  knows,
+  mutate,
+  nextWake,
+  roomTtlMs,
+  snapshot,
+  stillHere,
+  tick,
+  type Joiner,
+  type Room,
+} from './session';
 import type { Question } from './trivia';
 
 // What the room answers the Worker, which sends it on as is. `questions` asks for the quiz's questions first.
@@ -31,7 +42,12 @@ export class RoomObject extends DurableObject {
     return true;
   }
 
-  async run(command: Record<string, unknown>, token: string, questions?: Question[]): Promise<RoomReply> {
+  async run(
+    command: Record<string, unknown>,
+    token: string,
+    questions?: Question[],
+    joiner?: Joiner,
+  ): Promise<RoomReply> {
     const now = Date.now();
     const r = await this.load(now);
     if (!r) return { status: 404, body: { error: 'Room code not found.' } };
@@ -41,12 +57,18 @@ export class RoomObject extends DurableObject {
       return { status: 200, body: {}, questions: true };
     this.sweep(now);
     const here = stillHere(r, this.tokens(now), now);
+    const before = r.phase;
     try {
-      const { dirty, extras } = mutate(r, command, token, now, questions);
+      const { dirty, extras } = mutate(r, command, token, now, questions, joiner);
       if (dirty || here) await this.save(r, now);
+      if (ended(before, r)) await award(r, now);
       return { status: 200, body: { ...extras, room: snapshot(r, now, extras.playerToken || token) } };
     } catch (e) {
-      if (here) await this.save(r, now);
+      if (here) {
+        await this.save(r, now);
+        // A late command can end the match before it fails. Saved in results, the match is judged now or never.
+        if (ended(before, r)) await award(r, now);
+      }
       if (e instanceof GameError) return { status: e.status, body: { error: e.message } };
       throw e;
     }
@@ -64,8 +86,11 @@ export class RoomObject extends DurableObject {
       // The room wakes every ping window while sockets are open, so fresher presence alone is not saved:
       // the next call works it out again from the sockets.
       stillHere(r, this.tokens(now), now);
-      if (tick(r, now)) await this.save(r, now);
-      else {
+      const before = r.phase;
+      if (tick(r, now)) {
+        await this.save(r, now);
+        if (ended(before, r)) await award(r, now);
+      } else {
         // Nothing to save, but who is connected may have changed: wake for what comes next and show it.
         await this.wake(r, now, (await this.ctx.storage.get<number>('expires'))!);
         this.show(r, now);

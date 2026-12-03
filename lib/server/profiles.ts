@@ -48,6 +48,8 @@ export function publicProfile(p: Profile | null) {
   const cutoff = String(Number(today.slice(0, 4)) - 18) + today.slice(4);
   return { id: p.id, name: p.name, avatar: p.avatar, adult: p.birthday <= cutoff };
 }
+// Only for replies to the profile's own session.
+export const ownProfile = (p: Profile | null) => (p ? { ...publicProfile(p)!, birthday: p.birthday } : null);
 // 100,000 rounds is the most the Workers runtime allows for PBKDF2.
 export async function passwordHash(password: string, salt: string) {
   const enc = new TextEncoder();

@@ -1,27 +1,7 @@
-import {
-  advanceDuel,
-  bangWhenAllShot,
-  duelBots,
-  duelView,
-  duelWakes,
-  leaveDuel,
-  rearm,
-  startDuel,
-  type Duel,
-} from './duel';
+import { duelModule, type Duel } from './duel';
 import { roundChoices } from '../quiz/rounds';
 import { GameError, games, type Game } from './games';
-import {
-  advanceQuiz,
-  answerQuiz,
-  choosePower,
-  hurryQuiz,
-  quizBots,
-  quizView,
-  quizWakes,
-  startQuiz,
-  type Quiz,
-} from './quiz';
+import { quizModule, type Quiz } from './quiz';
 import type { Question } from './trivia';
 import { botSeats, gameIds, type Difficulty, type RoomSnapshot } from '../contract';
 import { botColors, botLevel, botName } from './bots';
@@ -34,7 +14,9 @@ import {
   leaveMatch,
   matchWakes,
   hostMatch,
+  idleMatch,
   playMatch,
+  playsWith,
   resumeMatch,
   startMatch,
   tickMatch,
@@ -42,10 +24,9 @@ import {
   type MatchContext,
 } from './engine';
 import { activeModule, moduleForAction, moduleForGame, moduleForHostAction, modules } from './modules';
-import { addTiebreak, totalRounds } from './rounds';
-import { bankLeft, islandMove, startIsland, totalPoints } from './island';
-import { active, goal, handSize, pointsFor, resources, type Island } from '../island/board';
-import { botMove } from './island-bot';
+import { totalRounds } from './rounds';
+import type { Island } from '../island/board';
+import { settlersModule } from './settlers';
 type Player = {
   bot?: boolean;
   difficulty?: Difficulty;
@@ -53,6 +34,8 @@ type Player = {
   joinId?: string;
   // A bot is playing this disconnected player's seat until they return.
   standIn?: boolean;
+  // The profile this seat plays as, never sent to any screen. Only that profile can take the seat back.
+  profileId?: string;
   id: string;
   token: string;
   name: string;
@@ -90,12 +73,16 @@ export type Room = {
   kings?: Kings;
   storm?: Storm;
   revealing?: boolean;
+  // The match ended because players left or were removed, not by playing it out.
+  endedEarly?: boolean;
   started: number;
   deadline: number;
   signalAt: number;
   pausedAt: number;
 };
 type Command = Record<string, unknown>;
+// The profile a phone is signed in to when it joins, read by the server from its session, never from the command.
+export type Joiner = { id: string; name: string; avatar: string };
 const connected = (p: Player, now: number) => !!p.bot || now - p.lastSeen < 25000;
 const context = (r: Room, now: number): MatchContext => ({
   now,
@@ -108,10 +95,6 @@ const signalLeadMs = 1800;
 // How long a reaction stays on the TV, and how often one phone can send one.
 const cheerMs = 4000;
 const cheerGapMs = 700;
-// Nobody reacts faster than this, so a quicker tap was a guess.
-const fastestReactionMs = 80;
-// Most of a late tap's delay we accept as network time: enough to lose a message twice on a slow phone.
-const networkAllowanceMs = 3000;
 function gameId(value: unknown): Game {
   const game = gameIds.find((id) => id === value);
   if (game) return game;
@@ -141,30 +124,6 @@ export function newRoom(code: string, body: Command): Room {
     pausedAt: 0,
   };
 }
-function playIsland(r: Room, p: Player, command: Command, now: number) {
-  const board = r.island!;
-  islandMove(board, p.id, p.name, command);
-  // One move can change several scores, such as taking the longest road from someone.
-  for (const player of r.players) player.score = pointsFor(board, player.id);
-  if (totalPoints(board, active(board)) >= goal) {
-    r.phase = 'results';
-    for (const player of r.players) player.score = totalPoints(board, player.id);
-  }
-  r.botAt = now + 1150;
-}
-function advanceBots(r: Room, now: number) {
-  const board = r.island;
-  if (!board || r.phase !== 'playing' || now < (r.botAt ?? 0)) return false;
-  for (const p of r.players) {
-    if (!p.bot && !p.standIn) continue;
-    const move = botMove(board, p.id);
-    if (move) {
-      playIsland(r, p, { ...move, revision: board.revision }, now);
-      return true;
-    }
-  }
-  return false;
-}
 // How long a room lives after its last change.
 export const roomTtlMs = 24 * 60 * 60 * 1000;
 // Whether a token opens this room: the host's, or a player's.
@@ -184,66 +143,34 @@ export function stillHere(r: Room, tokens: string[], now: number) {
 // Moves the room on to `now` with no player acting: deadlines, bots and races. Returns whether it changed.
 export function tick(r: Room, now: number) {
   const moved = advance(r, now);
-  return advanceBots(r, now) || moved;
+  return idle(r, now) || moved;
 }
 // The next moment `tick` would change the room by itself, or null when only a player can move it on.
 export function nextWake(r: Room, now: number): number | null {
-  if (r.phase !== 'playing') return null;
   const engine = activeModule(r);
-  const board = r.island;
-  const islandBots = board && r.players.some((p) => (p.bot || p.standIn) && botMove(board, p.id));
-  const times = engine
-    ? matchWakes(engine, r, context(r, now))
-    : [
-        r.quiz || r.duel ? r.deadline : 0,
-        ...(r.quiz ? quizWakes(r) : []),
-        ...(r.duel ? duelWakes(r) : []),
-        islandBots ? (r.botAt ?? 0) : 0,
-      ];
+  if (r.phase !== 'playing' || !engine) return null;
   // Anything already due was handled by the tick that came before.
-  const due = times.filter((t) => t > now);
+  const due = matchWakes(engine, r, context(r, now)).filter((t) => t > now);
   return due.length ? Math.min(...due) : null;
 }
 function advance(r: Room, now: number) {
   const engine = activeModule(r);
-  if (engine) return tickMatch(engine, r, context(r, now));
-  if (r.phase !== 'playing') return false;
-  // Bots act first, so an answer planned before the deadline still counts.
-  const { bots } = context(r, now);
-  let acted = false;
-  if (r.quiz && quizBots(r, bots, now)) {
-    hurryQuiz(r, (p) => connected(p as Player, now), now);
-    acted = true;
-  }
-  if (r.duel && duelBots(r, bots, now)) {
-    bangWhenAllShot(r, now);
-    acted = true;
-  }
-  const moved = r.quiz
-    ? advanceQuiz(r, (p) => connected(p as Player, now), now)
-    : r.duel
-      ? advanceDuel(r, now)
-      : false;
-  if (moved === 'over') {
-    // A quiz needs a spare question for the extra round. Rooms from before tie-breaks have none.
-    if (addTiebreak(r, !r.quiz || !!r.quiz.rounds[r.round])) return advance(r, now);
-    r.phase = 'results';
-    r.deadline = 0;
-    return true;
-  }
-  return moved || acted;
+  return engine ? tickMatch(engine, r, context(r, now)) : false;
+}
+// What the game does by itself between commands: on a wake or a screen's refresh, never before a command.
+function idle(r: Room, now: number) {
+  const engine = activeModule(r);
+  return engine ? idleMatch(engine, r, context(r, now)) : false;
 }
 function lobby(r: Room) {
   r.revealing = false;
+  delete r.endedEarly;
   r.phase = 'lobby';
   r.round = 0;
   delete r.tiebreaks;
   delete r.contenders;
   r.deadline = 0;
   r.signalAt = 0;
-  delete r.quiz;
-  delete r.duel;
-  delete r.island;
   for (const m of modules) clearMatch(m, r);
   r.players.forEach((p) => {
     p.answered = false;
@@ -258,15 +185,12 @@ function clearStandIns(r: Room) {
     p.standIn = undefined;
   });
 }
-function reactionTime(command: Command, now: number, signal: number): number | null {
-  const elapsed = now - signal;
-  if (command.early === true || elapsed < 0) return null;
-  const reported = command.reactionMs;
-  if (typeof reported !== 'number' || !Number.isFinite(reported)) throw new GameError('Invalid reaction.');
-  const ms = Math.round(Math.max(reported, elapsed - networkAllowanceMs));
-  return ms < fastestReactionMs ? null : ms;
-}
 function removePlayer(r: Room, p: Player, now: number) {
+  const before = r.phase;
+  dropPlayer(r, p, now);
+  if (before !== 'results' && r.phase === 'results') r.endedEarly = true;
+}
+function dropPlayer(r: Room, p: Player, now: number) {
   r.players = r.players.filter((other) => p !== other);
   if (r.phase !== 'playing' && r.phase !== 'paused') return;
   if (!r.players.length) {
@@ -295,14 +219,7 @@ function removePlayer(r: Room, p: Player, now: number) {
   // While paused, the deadline moves forward on resume.
   const at = r.phase === 'paused' ? r.pausedAt : now;
   const engine = activeModule(r);
-  if (engine) {
-    leaveMatch(engine, r, p.id, context(r, at));
-    return;
-  }
-  if (r.duel) {
-    leaveDuel(r, p.id, at);
-    if (r.players.length < 2) r.phase = 'results';
-  } else if (r.quiz) hurryQuiz(r, (other) => connected(other as Player, at), at);
+  if (engine) leaveMatch(engine, r, p.id, context(r, at));
 }
 function start(r: Room, now: number, questions: Question[]) {
   const { name, minPlayers, maxPlayers } = games[r.game];
@@ -314,22 +231,7 @@ function start(r: Room, now: number, questions: Question[]) {
   lobby(r);
   r.phase = 'playing';
   const engine = moduleForGame(r.game);
-  if (engine) {
-    startMatch(engine, r, context(r, now));
-    return;
-  }
-  if (r.game === 'quiz') startQuiz(r, questions, now);
-  if (r.game === 'reaction') startDuel(r, now);
-  if (r.game === 'settlers') {
-    const used = new Set<string>();
-    for (const p of r.players) {
-      if (used.has(p.color.toLowerCase()))
-        p.color = ['#bc96ff', '#ffae65', '#69dafa', '#c3f76a'].find((c) => !used.has(c))!;
-      used.add(p.color.toLowerCase());
-    }
-    r.botAt = now + 1150;
-    r.island = startIsland(r.players.map((p) => p.id));
-  }
+  if (engine) startMatch(engine, r, { ...context(r, now), questions });
 }
 function textField(value: unknown, max: number, label: string): string {
   if (typeof value !== 'string' || !value.trim() || value.trim().length > max)
@@ -337,7 +239,14 @@ function textField(value: unknown, max: number, label: string): string {
   return value.trim();
 }
 // `questions` are what a quiz starting now can ask.
-export function mutate(r: Room, command: Command, token: string, now: number, questions: Question[] = []) {
+export function mutate(
+  r: Room,
+  command: Command,
+  token: string,
+  now: number,
+  questions: Question[] = [],
+  joiner?: Joiner,
+) {
   const { action } = command;
   let dirty = advance(r, now);
   const extras: Record<string, string> = {};
@@ -350,9 +259,19 @@ export function mutate(r: Room, command: Command, token: string, now: number, qu
       again.standIn = undefined;
       return { dirty: true, extras: { playerId: again.id, playerToken: again.token } };
     }
-    const wanted = typeof command.name === 'string' ? command.name.trim().toLowerCase() : '';
-    const dropped = r.players.find((p) => p.name.toLowerCase() === wanted && !connected(p, now));
-    if (dropped && r.phase !== 'ended') {
+    const profile = command.guest === true ? undefined : joiner;
+    const wanted = profile
+      ? profile.name.toLowerCase()
+      : typeof command.name === 'string'
+        ? command.name.trim().toLowerCase()
+        : '';
+    // A signed-in seat comes back to its own profile only, so a guest cannot play as someone's profile.
+    const dropped = r.players.find((p) =>
+      profile ? p.profileId === profile.id : !p.profileId && p.name.toLowerCase() === wanted,
+    );
+    if (dropped && profile && connected(dropped, now))
+      throw new GameError('You are already playing in this room on another phone.', 409);
+    if (dropped && !connected(dropped, now) && r.phase !== 'ended') {
       // A fresh token moves the seat to this phone; the old one stops working.
       dropped.token = crypto.randomUUID();
       dropped.joinId = joinId;
@@ -362,10 +281,14 @@ export function mutate(r: Room, command: Command, token: string, now: number, qu
     }
     if (r.phase !== 'lobby') throw new GameError('This room is no longer accepting players.', 409);
     if (r.players.length >= games[r.game].maxPlayers) throw new GameError('This room is full.', 409);
-    const name = textField(command.name, 20, 'nickname');
+    const name = profile ? profile.name : textField(command.name, 20, 'nickname');
     if (r.players.some((p) => p.name.toLowerCase() === name.toLowerCase()))
-      throw new GameError('That nickname is already in the room.');
-    const avatar = textField(command.avatar ?? '🎮', 32, 'avatar');
+      throw new GameError(
+        profile
+          ? 'Someone here already goes by your name. Join as a guest with another one.'
+          : 'That nickname is already in the room.',
+      );
+    const avatar = profile ? profile.avatar : textField(command.avatar ?? '🎮', 32, 'avatar');
     const color = command.color ?? '#A783FF';
     if (typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color))
       throw new GameError('Choose a player color.');
@@ -375,6 +298,7 @@ export function mutate(r: Room, command: Command, token: string, now: number, qu
       id,
       token: playerToken,
       joinId,
+      profileId: profile?.id,
       name,
       avatar,
       color,
@@ -396,7 +320,7 @@ export function mutate(r: Room, command: Command, token: string, now: number, qu
     player.standIn = undefined;
     dirty = true;
   }
-  if (action === 'view') return { dirty: advanceBots(r, now) || dirty, extras };
+  if (action === 'view') return { dirty: idle(r, now) || dirty, extras };
   if (r.phase === 'ended') throw new GameError('The host has ended this room.', 410);
   const engine = moduleForAction(action);
   if (action === 'cheer' && player) {
@@ -412,10 +336,6 @@ export function mutate(r: Room, command: Command, token: string, now: number, qu
     if (r.phase !== 'lobby' || typeof command.ready !== 'boolean')
       throw new GameError('Ready status can be set in the lobby.');
     player.ready = command.ready;
-  } else if (action === 'island' && player) {
-    if (!r.island || r.phase !== 'playing')
-      throw new GameError(r.phase === 'paused' ? 'The game is paused.' : 'The match is not active.', 409);
-    playIsland(r, player, command, now);
   } else if (engine && player) {
     playMatch(engine, r, player.id, command, context(r, now));
   } else if (action === 'input' && player) {
@@ -424,23 +344,8 @@ export function mutate(r: Room, command: Command, token: string, now: number, qu
     if (r.game === 'pyramid') throw new GameError('Use the Pyramid controls.');
     if (r.game === 'kings') throw new GameError('Use the Kings Cup controls.');
     if (r.phase !== 'playing' || command.round !== r.round) throw new GameError('This round is closed.', 409);
-    if (r.quiz) {
-      answerQuiz(r, player, command, now);
-      hurryQuiz(r, (p) => connected(p as Player, now), now);
-    } else if (r.duel) {
-      if (r.revealing || command.draw !== r.duel.draw) throw new GameError('This draw is over.', 409);
-      if (!r.duel.alive.includes(player.id)) throw new GameError('You are out of this round.', 409);
-      if (player.answered) return { dirty, extras };
-      const ms = reactionTime(command, now, r.signalAt);
-      if (ms === null) player.early = true;
-      else player.reactionMs = ms;
-      player.answered = true;
-      bangWhenAllShot(r, now);
-    }
-  } else if (action === 'quizPower' && player) {
-    if (!r.quiz || r.phase !== 'playing') throw new GameError('The quiz is not active.', 409);
-    choosePower(r, player.id, command);
-    hurryQuiz(r, (p) => connected(p as Player, now), now);
+    const own = moduleForGame(r.game);
+    if (own && playsWith(own, action)) playMatch(own, r, player.id, command, context(r, now));
   } else if (host && moduleForHostAction(action)) {
     hostMatch(moduleForHostAction(action)!, r, command, context(r, now));
   } else if (host) {
@@ -503,12 +408,8 @@ export function mutate(r: Room, command: Command, token: string, now: number, qu
         r.started += delta;
         r.deadline += delta;
         if (r.signalAt) r.signalAt += delta;
-        if (r.quiz)
-          for (const pick of Object.values(r.quiz.picks)) if (r.quiz.stage === 'question') pick.at += delta;
-        // A fresh signal keeps resuming from giving away the moment.
-        if (r.duel) rearm(r, now);
         const engine = activeModule(r);
-        if (engine) resumeMatch(engine, r, delta);
+        if (engine) resumeMatch(engine, r, delta, context(r, now));
         r.phase = 'playing';
         break;
       }
@@ -547,36 +448,20 @@ export function mutate(r: Room, command: Command, token: string, now: number, qu
 export function snapshot(r: Room, now: number, token = ''): RoomSnapshot {
   const viewer = r.players.find((p) => p.token === token);
   const host = !!token && token === r.hostToken;
-  const board = r.island;
-  const island = board
-    ? (({ hands, deck, dev, ...publicBoard }) => ({
-        ...publicBoard,
-        hand: viewer ? hands[viewer.id] : undefined,
-        // An offer saved before offers could hold several cards.
-        offer: typeof publicBoard.offer?.give === 'string' ? null : publicBoard.offer,
-        bankEmpty: resources.filter((k) => !bankLeft(board)[k]),
-        // How many cards everyone holds is public; which ones is not.
-        handSizes: Object.fromEntries(Object.entries(hands).map(([id, hand]) => [id, handSize(hand)])),
-        devHand: viewer && (dev?.[viewer.id] ?? []),
-        devSizes: Object.fromEntries(Object.keys(hands).map((id) => [id, dev?.[id]?.length ?? 0])),
-        deckLeft: deck?.length ?? 0,
-      }))(board)
-    : undefined;
   const clock = r.phase === 'paused' ? r.pausedAt : now;
   const signalAt = r.signalAt && clock >= r.signalAt - signalLeadMs ? r.signalAt : null;
-  const quiz =
-    r.quiz && (r.phase === 'playing' || r.phase === 'paused')
-      ? quizView(r, viewer?.id, host, clock)
-      : undefined;
+  const who = { id: viewer?.id, host, clock };
+  // The quiz shows only during the match: its results are the scores.
+  const quiz = r.phase === 'playing' || r.phase === 'paused' ? viewMatch(quizModule, r, who) : undefined;
   // Who shot when stays secret until the smoke clears.
   const shotsShown = !r.duel || !!r.revealing;
   return {
-    island,
-    pyramid: viewMatch(pyramidModule, r, { id: viewer?.id, host }),
-    kings: viewMatch(kingsModule, r, { id: viewer?.id, host }),
-    storm: viewMatch(stormModule, r, { id: viewer?.id, host }),
+    island: viewMatch(settlersModule, r, who),
+    pyramid: viewMatch(pyramidModule, r, who),
+    kings: viewMatch(kingsModule, r, who),
+    storm: viewMatch(stormModule, r, who),
     quiz: quiz?.view,
-    duel: r.duel ? duelView(r.duel) : undefined,
+    duel: viewMatch(duelModule, r, who),
     code: r.code,
     game: r.game,
     phase: r.phase,
@@ -609,6 +494,7 @@ export function snapshot(r: Room, now: number, token = ''): RoomSnapshot {
       gained: p.gained,
       ready: p.ready,
       connected: connected(p, now),
+      signedIn: !!p.profileId,
       score: p.score,
       answered: p.answered,
     })),

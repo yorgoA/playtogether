@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { passwordHash } from '../lib/server/profiles';
+import { profileAvatars } from '../lib/contract/profile';
+import { passwordHash, publicProfile } from '../lib/server/profiles';
 import { GET as afterHours } from '../app/api/after-hours/route';
 import { GET as whoAmI, POST as account } from '../app/api/profile/route';
 import { cookieFrom, get, json, post } from './api-helpers';
@@ -21,12 +22,14 @@ const register = (extra: Record<string, unknown> = {}) =>
   account(post('/api/profile', { ...adult, ...extra }));
 
 describe('registering', () => {
-  it('creates a profile, signs in with a cookie and never reveals the birth date', async () => {
+  it('creates a profile, signs in with a cookie and shows the birth date to its owner only', async () => {
     const response = await register();
     const body = await json(response);
     expect(response.status).toBe(200);
-    expect(body.profile).toMatchObject({ name: 'Sam', avatar: '🐼', adult: true });
-    expect(JSON.stringify(body)).not.toMatch(/1990|hash|salt/);
+    expect(body.profile).toMatchObject({ name: 'Sam', avatar: '🐼', adult: true, birthday: '1990-05-17' });
+    expect(JSON.stringify(body)).not.toMatch(/hash|salt/);
+    // What rooms and other players may be told about a profile.
+    expect(JSON.stringify(publicProfile({ ...adult, id: 'x' }))).not.toMatch(/1990|birthday/);
     const cookie = response.headers.get('set-cookie')!;
     expect(cookie).toMatch(/HttpOnly/);
     expect(cookie).toMatch(/SameSite=Strict/);
@@ -63,6 +66,10 @@ describe('registering', () => {
   });
   it('falls back to a safe avatar', async () => {
     expect((await json(await register({ avatar: '<script>' }))).profile.avatar).toBe('🦊');
+  });
+  it('accepts every avatar the rooms offer', async () => {
+    for (const [i, avatar] of profileAvatars.entries())
+      expect((await json(await register({ name: 'P' + i, avatar }))).profile.avatar).toBe(avatar);
   });
   it('needs a JSON body', async () => {
     const response = await account(
@@ -146,5 +153,78 @@ describe('18+ shelf', () => {
     };
     expect((await json(await register({ name: 'Today', birthday: day(0) }))).profile.adult).toBe(true);
     expect((await json(await register({ name: 'Tomorrow', birthday: day(1) }))).profile.adult).toBe(false);
+  });
+});
+
+describe('editing a profile', () => {
+  const edit = (body: Record<string, unknown>, cookie?: string) =>
+    account(post('/api/profile', body, cookie ? { cookie } : {}));
+  const me = async (cookie: string) => (await json(await whoAmI(get('/api/profile', { cookie })))).profile;
+
+  it('gives the owner their birth date when they come back, read-only', async () => {
+    const cookie = cookieFrom(await register());
+    expect(await me(cookie)).toMatchObject({ name: 'Sam', birthday: '1990-05-17' });
+    const again = await account(
+      post('/api/profile', { action: 'login', name: 'Sam', password: 'correct horse' }),
+    );
+    expect((await json(again)).profile.birthday).toBe('1990-05-17');
+    expect((await edit({ action: 'birthday', birthday: '2015-01-01' }, cookie)).status).toBe(400);
+  });
+  it('needs a session', async () => {
+    await register();
+    expect((await edit({ action: 'rename', name: 'Max' })).status).toBe(401);
+    expect((await edit({ action: 'avatar', avatar: '🐸' })).status).toBe(401);
+    expect(sqlite.prepare('SELECT name, avatar FROM profiles').get()).toEqual({ name: 'Sam', avatar: '🐼' });
+  });
+  it('renames the profile, which then signs in with the new name', async () => {
+    const cookie = cookieFrom(await register());
+    const renamed = await edit({ action: 'rename', name: '  Max  ' }, cookie);
+    expect(renamed.status).toBe(200);
+    expect((await json(renamed)).profile).toMatchObject({ name: 'Max', birthday: '1990-05-17' });
+    expect(await me(cookie)).toMatchObject({ name: 'Max' });
+    const login = (name: string) =>
+      account(post('/api/profile', { action: 'login', name, password: 'correct horse' }));
+    expect((await login('Max')).status).toBe(200);
+    expect((await login('Sam')).status).toBe(401);
+    expect((await register()).status).toBe(200);
+  });
+  it("keeps names unique ignoring case, but lets a profile change its own name's case", async () => {
+    const cookie = cookieFrom(await register());
+    await register({ name: 'Tess' });
+    const taken = await edit({ action: 'rename', name: 'TESS' }, cookie);
+    expect(taken.status).toBe(409);
+    expect(await me(cookie)).toMatchObject({ name: 'Sam' });
+    expect((await edit({ action: 'rename', name: 'SAM' }, cookie)).status).toBe(200);
+    expect(await me(cookie)).toMatchObject({ name: 'SAM' });
+  });
+  it.each([
+    ['an empty name', { action: 'rename', name: '   ' }],
+    ['a name over 32 characters', { action: 'rename', name: 'x'.repeat(33) }],
+    ['a name that is not text', { action: 'rename', name: 42 }],
+    ['an avatar the rooms do not offer', { action: 'avatar', avatar: '<script>' }],
+    ['no avatar', { action: 'avatar' }],
+  ])('rejects %s', async (_label, body) => {
+    const cookie = cookieFrom(await register());
+    expect((await edit(body, cookie)).status).toBe(400);
+    expect(await me(cookie)).toMatchObject({ name: 'Sam', avatar: '🐼' });
+  });
+  it('changes the avatar', async () => {
+    const cookie = cookieFrom(await register());
+    const changed = await edit({ action: 'avatar', avatar: '🐸' }, cookie);
+    expect((await json(changed)).profile).toMatchObject({ name: 'Sam', avatar: '🐸' });
+    expect(await me(cookie)).toMatchObject({ avatar: '🐸' });
+  });
+  it('limits changes to 20 an hour per profile', async () => {
+    const cookie = cookieFrom(await register());
+    for (let i = 0; i < 20; i++)
+      expect((await edit({ action: 'avatar', avatar: profileAvatars[i % 9] }, cookie)).status).toBe(200);
+    const blocked = await edit({ action: 'rename', name: 'Max' }, cookie);
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(await me(cookie)).toMatchObject({ name: 'Sam' });
+    // Another profile keeps its own allowance.
+    expect(
+      (await edit({ action: 'rename', name: 'Max' }, cookieFrom(await register({ name: 'Tess' })))).status,
+    ).toBe(200);
   });
 });
