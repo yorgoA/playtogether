@@ -36,7 +36,8 @@ function nextFocus(from:DOMRect,key:string,els:HTMLElement[]){
 }
 function move(el:HTMLElement){el.focus({preventScroll:true});el.scrollIntoView({block:'nearest',inline:'nearest'})}
 // Arrow keys move focus between buttons and links; Back calls `back`. A dialog keeps focus inside it.
-export function useRemote(back:()=>void){
+// `back` returns false when it had nothing to close, so the TV gets the key and can leave the app.
+export function useRemote(back:()=>boolean){
  const latest=useRef(back);
  useEffect(()=>{latest.current=back});
  useEffect(()=>{
@@ -44,7 +45,7 @@ export function useRemote(back:()=>void){
    if(e.defaultPrevented||e.altKey||e.ctrlKey||e.metaKey)return;
    const cur=document.activeElement as HTMLElement|null,field=typing(cur);
    const isBack=backKeys.includes(e.key)||backCodes.includes(e.keyCode)||(e.key==='Backspace'&&!field)||(e.key==='Escape'&&!document.querySelector('dialog[open]'));
-   if(isBack){if(e.key==='Escape'&&field){cur!.blur();return}e.preventDefault();latest.current();return}
+   if(isBack){if(e.key==='Escape'&&field){cur!.blur();return}if(latest.current())e.preventDefault();return}
    if(!arrows.includes(e.key))return;
    // Text fields keep Left and Right for the cursor until it reaches an end.
    if(field&&(e.key==='ArrowLeft'||e.key==='ArrowRight')){

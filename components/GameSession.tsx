@@ -1,5 +1,5 @@
 "use client";
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import {api,drinking,scoreText,games,hostKey,RoomError,saved,useRoom,useSignal,type GameId,type Room,type Seat} from '@/lib/controller/room';
 import RoomQR from './RoomQR';
 import {IslandTV} from './IslandGame';
@@ -39,7 +39,9 @@ export function Ranks({room}:{room:Room}){
  const players=[...room.players].sort((a,b)=>b.score-a.score);
  return <ol className="pt-ranks">{players.map((p,i)=><li key={p.id}><span className="pt-rank-num">{players.findIndex(person=>person.score===p.score)+1}</span><span className="pt-avatar" style={{background:p.color}}>{p.avatar}</span><b>{p.name}</b><span>{scoreText(room.game,p.score)}</span></li>)}</ol>
 }
-export default function GameSession({game,onExit}:{game:string,onExit:()=>void}){
+// `back` names where leaving goes: the game's page, or the hub view the game was started from.
+// `onBack` is given what the remote's Back does here, since the hub owns the remote.
+export default function GameSession({game,back:backTo,onBack,onExit}:{game:string,back:string,onBack:(leave:()=>void)=>void,onExit:()=>void}){
  const selected:GameId=Object.hasOwn(games,game)?game as GameId:'quiz';
  const [seat,setSeat]=useState<Seat|null>(null),[initError,setInitError]=useState(''),[retry,setRetry]=useState(0),[confirm,setConfirm]=useState(false),[quiet,setQuiet]=useState(false),[level,setLevel]=useState<Difficulty>('normal');
  useEffect(()=>setQuiet(isMuted()),[]);
@@ -56,12 +58,25 @@ export default function GameSession({game,onExit}:{game:string,onExit:()=>void})
  const joinUrl=seat?(origin.url||origin.local)+'/join?code='+encodeURIComponent(seat.code):'';
  const missing=room?.players.filter(p=>!p.bot&&!p.connected&&!p.standIn)??[];
  const midIsland=room?.game==='settlers'&&!!room.island&&room.phase!=='results';
- const back=<button className="pt-secondary" onClick={onExit}>Game library</button>;
+ const back=<button className="pt-secondary" onClick={onExit}>Back to {backTo}</button>;
+ // Leaving a room on the TV ends it. It asks first only when someone would lose something: players have
+ // joined the lobby, or a match is running. An empty lobby or the final scores close without asking.
+ // The TV stays if `end` fails, so phones are never left in a room nothing drives.
+ const ask=useRef<HTMLDialogElement>(null);
+ async function endRoom(){setConfirm(false);if(room&&room.phase!=='ended'&&!(await command({action:'end'})))return;localStorage.removeItem(hostKey);onExit()}
+ function leave(){
+  if(confirm){setConfirm(false);return}
+  if(!room||room.phase==='ended'){onExit();return}
+  if(room.phase==='results'||(room.phase==='lobby'&&!room.players.some(p=>!p.bot)))void endRoom();
+  else setConfirm(true);
+ }
+ useEffect(()=>{onBack(leave)});
+ useEffect(()=>{if(confirm)ask.current?.showModal();else ask.current?.close()},[confirm]);
  const over=room?.phase==='results';
  const seats=room?botSeats[room.game]??0:0,bots=room?.players.filter(p=>p.bot).length??0;
  // Island bots play one way, so only other games offer a level.
  const levels=room?.game!=='settlers';
- return <main className="pt-session"><header className="pt-session-nav"><span className="pt-session-brand"><img width="35" height="35" src="/favicon.svg" alt=""/><span>Play<span style={{color:"var(--pt-lime)"}}>Together</span></span></span><button className="pt-secondary sound-button" aria-pressed={!quiet} onClick={()=>{setMuted(!quiet);setQuiet(!quiet)}}>{quiet?'🔇 Sound off':'🔊 Sound on'}</button>{back}</header>
+ return <main className="pt-session"><header className="pt-session-nav"><span className="pt-session-brand"><img width="35" height="35" src="/favicon.svg" alt=""/><span>Play<span style={{color:"var(--pt-lime)"}}>Together</span></span></span><button className="pt-secondary sound-button" aria-pressed={!quiet} onClick={()=>{setMuted(!quiet);setQuiet(!quiet)}}>{quiet?'🔇 Sound off':'🔊 Sound on'}</button></header>
  {!room?<div className="pt-pane"><h1>{initError?'Room unavailable':'Opening your room…'}</h1><p>{initError||'Connecting to the game server.'}</p>{initError&&<button className="pt-primary" onClick={()=>setRetry(retry+1)}>Try again</button>}</div>:<>
  <div className="pt-game-head"><div><small>{room.phase==='lobby'?'GAME LOBBY':over?'FINAL SCORES':'NOW PLAYING'}</small><h1>{games[room.game].title}</h1></div><span className="pt-room-tag">Room <b>{room.code}</b></span></div>
  <Cheers key={room.code} room={room}/>
@@ -80,6 +95,7 @@ export default function GameSession({game,onExit}:{game:string,onExit:()=>void})
  :<section className="pt-pane play-floor">{room.game!=='settlers'&&room.game!=='storm'&&!drinking(room.game)&&<div className="pt-row"><small>{roundLabel(room)}</small></div>}
  {room.storm?<StormTV room={room} board={room.storm} now={now}/>:room.game==='kings'&&room.kings?<KingsTV room={room} board={room.kings} command={command} busy={busy}/>:room.game==='pyramid'&&room.pyramid?<PyramidTV room={room} board={room.pyramid} command={command} busy={busy}/>:room.game==='settlers'?<IslandTV room={room}/>:room.quiz?<QuizTV room={room} quiz={room.quiz} now={now}/>:room.duel?<DuelTV room={room} duel={room.duel} go={go}/>:null}
  <div className="pt-actions"><button className="pt-secondary" disabled={busy} onClick={()=>command({action:room.phase==='paused'?'resume':'pause'})}>{room.phase==='paused'?'Resume':'Pause'}</button><button className="pt-secondary" disabled={busy} onClick={()=>command({action:'restart'})}>Restart match</button><button className="pt-secondary" disabled={busy} onClick={()=>command({action:'lobby'})}>Return to lobby</button></div></section>}
- {room.phase!=='ended'&&<footer className="pt-room-foot">{confirm?<><span>End this room for everyone?</span><button className="pt-secondary" onClick={()=>setConfirm(false)}>Cancel</button><button className="pt-secondary" onClick={async()=>{if(await command({action:'end'})){localStorage.removeItem(hostKey);onExit()}}}>End room</button></>:<button className="pt-text" onClick={()=>setConfirm(true)}>End session</button>}</footer>}
+ {room.phase!=='ended'&&<footer className="pt-room-foot"><button className="pt-text" onClick={leave}>Back to {backTo}</button></footer>}
+ <dialog ref={ask} className="pt-confirm" aria-labelledby="pt-confirm-title" onCancel={e=>{e.preventDefault();setConfirm(false)}}><h2 id="pt-confirm-title">End this room?</h2><p>Everyone&apos;s phone will be disconnected.</p><div className="pt-actions">{confirm&&<button className="pt-primary" autoFocus onClick={()=>setConfirm(false)}>Stay</button>}<button className="pt-secondary" disabled={busy} onClick={()=>void endRoom()}>End room</button></div></dialog>
  </>}</main>
 }

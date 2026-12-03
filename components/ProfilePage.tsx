@@ -73,7 +73,7 @@ export default function ProfilePage(){
  useEffect(()=>{fetch('/api/profile').then(r=>r.json() as Promise<{profile:Viewer|null}>).then(v=>setViewer(v.profile)).catch(()=>setViewer(null))},[]);
  useEffect(()=>{if(viewer)loadProgress().then(setEarned).catch(()=>{})},[viewer]);
  const router=useRouter();
- useRemote(()=>router.push('/'));
+ useRemote(()=>{router.push('/');return true});
  const p=viewer?progress(earned,viewer.adult):null;
  return <div className="hub profilePage"><header className="top"><div className="topInner">
   <Link className="brand" href="/" aria-label="PlayTogether home"><span className="pLogo" aria-hidden/><span>Play<span>Together</span></span></Link>
