@@ -1,17 +1,7 @@
 import { duelModule, type Duel } from './duel';
 import { roundChoices } from '../quiz/rounds';
 import { GameError, games, type Game } from './games';
-import {
-  advanceQuiz,
-  answerQuiz,
-  choosePower,
-  hurryQuiz,
-  quizBots,
-  quizView,
-  quizWakes,
-  startQuiz,
-  type Quiz,
-} from './quiz';
+import { quizModule, type Quiz } from './quiz';
 import type { Question } from './trivia';
 import { botSeats, gameIds, type Difficulty, type RoomSnapshot } from '../contract';
 import { botColors, botLevel, botName } from './bots';
@@ -33,7 +23,7 @@ import {
   type MatchContext,
 } from './engine';
 import { activeModule, moduleForAction, moduleForGame, moduleForHostAction, modules } from './modules';
-import { addTiebreak, totalRounds } from './rounds';
+import { totalRounds } from './rounds';
 import { bankLeft, islandMove, startIsland, totalPoints } from './island';
 import { active, goal, handSize, pointsFor, resources, type Island } from '../island/board';
 import { botMove } from './island-bot';
@@ -183,33 +173,14 @@ export function nextWake(r: Room, now: number): number | null {
   const engine = activeModule(r);
   const board = r.island;
   const islandBots = board && r.players.some((p) => (p.bot || p.standIn) && botMove(board, p.id));
-  const times = engine
-    ? matchWakes(engine, r, context(r, now))
-    : [r.quiz ? r.deadline : 0, ...(r.quiz ? quizWakes(r) : []), islandBots ? (r.botAt ?? 0) : 0];
+  const times = engine ? matchWakes(engine, r, context(r, now)) : [islandBots ? (r.botAt ?? 0) : 0];
   // Anything already due was handled by the tick that came before.
   const due = times.filter((t) => t > now);
   return due.length ? Math.min(...due) : null;
 }
 function advance(r: Room, now: number) {
   const engine = activeModule(r);
-  if (engine) return tickMatch(engine, r, context(r, now));
-  if (r.phase !== 'playing') return false;
-  // Bots act first, so an answer planned before the deadline still counts.
-  const { bots } = context(r, now);
-  let acted = false;
-  if (r.quiz && quizBots(r, bots, now)) {
-    hurryQuiz(r, (p) => connected(p as Player, now), now);
-    acted = true;
-  }
-  const moved = r.quiz ? advanceQuiz(r, (p) => connected(p as Player, now), now) : false;
-  if (moved === 'over') {
-    // A quiz needs a spare question for the extra round. Rooms from before tie-breaks have none.
-    if (addTiebreak(r, !r.quiz || !!r.quiz.rounds[r.round])) return advance(r, now);
-    r.phase = 'results';
-    r.deadline = 0;
-    return true;
-  }
-  return moved || acted;
+  return engine ? tickMatch(engine, r, context(r, now)) : false;
 }
 function lobby(r: Room) {
   r.revealing = false;
@@ -219,7 +190,6 @@ function lobby(r: Room) {
   delete r.contenders;
   r.deadline = 0;
   r.signalAt = 0;
-  delete r.quiz;
   delete r.island;
   for (const m of modules) clearMatch(m, r);
   r.players.forEach((p) => {
@@ -264,11 +234,7 @@ function removePlayer(r: Room, p: Player, now: number) {
   // While paused, the deadline moves forward on resume.
   const at = r.phase === 'paused' ? r.pausedAt : now;
   const engine = activeModule(r);
-  if (engine) {
-    leaveMatch(engine, r, p.id, context(r, at));
-    return;
-  }
-  if (r.quiz) hurryQuiz(r, (other) => connected(other as Player, at), at);
+  if (engine) leaveMatch(engine, r, p.id, context(r, at));
 }
 function start(r: Room, now: number, questions: Question[]) {
   const { name, minPlayers, maxPlayers } = games[r.game];
@@ -281,10 +247,9 @@ function start(r: Room, now: number, questions: Question[]) {
   r.phase = 'playing';
   const engine = moduleForGame(r.game);
   if (engine) {
-    startMatch(engine, r, context(r, now));
+    startMatch(engine, r, { ...context(r, now), questions });
     return;
   }
-  if (r.game === 'quiz') startQuiz(r, questions, now);
   if (r.game === 'settlers') {
     const used = new Set<string>();
     for (const p of r.players) {
@@ -413,14 +378,6 @@ export function mutate(
     if (r.phase !== 'playing' || command.round !== r.round) throw new GameError('This round is closed.', 409);
     const own = moduleForGame(r.game);
     if (own && playsWith(own, action)) playMatch(own, r, player.id, command, context(r, now));
-    else if (r.quiz) {
-      answerQuiz(r, player, command, now);
-      hurryQuiz(r, (p) => connected(p as Player, now), now);
-    }
-  } else if (action === 'quizPower' && player) {
-    if (!r.quiz || r.phase !== 'playing') throw new GameError('The quiz is not active.', 409);
-    choosePower(r, player.id, command);
-    hurryQuiz(r, (p) => connected(p as Player, now), now);
   } else if (host && moduleForHostAction(action)) {
     hostMatch(moduleForHostAction(action)!, r, command, context(r, now));
   } else if (host) {
@@ -483,8 +440,6 @@ export function mutate(
         r.started += delta;
         r.deadline += delta;
         if (r.signalAt) r.signalAt += delta;
-        if (r.quiz)
-          for (const pick of Object.values(r.quiz.picks)) if (r.quiz.stage === 'question') pick.at += delta;
         const engine = activeModule(r);
         if (engine) resumeMatch(engine, r, delta, context(r, now));
         r.phase = 'playing';
@@ -542,19 +497,18 @@ export function snapshot(r: Room, now: number, token = ''): RoomSnapshot {
     : undefined;
   const clock = r.phase === 'paused' ? r.pausedAt : now;
   const signalAt = r.signalAt && clock >= r.signalAt - signalLeadMs ? r.signalAt : null;
-  const quiz =
-    r.quiz && (r.phase === 'playing' || r.phase === 'paused')
-      ? quizView(r, viewer?.id, host, clock)
-      : undefined;
+  const who = { id: viewer?.id, host, clock };
+  // The quiz shows only during the match: its results are the scores.
+  const quiz = r.phase === 'playing' || r.phase === 'paused' ? viewMatch(quizModule, r, who) : undefined;
   // Who shot when stays secret until the smoke clears.
   const shotsShown = !r.duel || !!r.revealing;
   return {
     island,
-    pyramid: viewMatch(pyramidModule, r, { id: viewer?.id, host }),
-    kings: viewMatch(kingsModule, r, { id: viewer?.id, host }),
-    storm: viewMatch(stormModule, r, { id: viewer?.id, host }),
+    pyramid: viewMatch(pyramidModule, r, who),
+    kings: viewMatch(kingsModule, r, who),
+    storm: viewMatch(stormModule, r, who),
     quiz: quiz?.view,
-    duel: viewMatch(duelModule, r, { id: viewer?.id, host }),
+    duel: viewMatch(duelModule, r, who),
     code: r.code,
     game: r.game,
     phase: r.phase,
