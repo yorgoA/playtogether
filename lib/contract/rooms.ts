@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { difficulties } from '../bots/rules';
+import { maxTraceValues } from '../kings/trace';
 import { cheerEmoji } from '../quiz/rules';
 
 // The room API, described once. The server checks requests against the command schemas, and the tests check
@@ -51,7 +52,7 @@ const playerCommands = [
   }),
   z.object({
     action: z.literal('kings'),
-    move: z.enum(['draw', 'pick', 'tap', 'drank', 'rule', 'done', 'catch']),
+    move: z.enum(['draw', 'pick', 'tap', 'trace', 'drank', 'rule', 'done', 'catch']),
     seq: z.number().int(),
     slot: z.number().int().min(0).max(51).optional(),
     target: z.string().max(60).optional(),
@@ -60,6 +61,8 @@ const playerCommands = [
     ms: z.number().min(0).optional(),
     // Catches: made up for one press and sent again with it, so a repeat does not count twice.
     press: z.string().min(8).max(64).optional(),
+    // Heaven: the S drawn so far, as x, y, x, y… from 0 to 100. Sent while drawing and with the final tap.
+    points: z.array(z.number().int().min(0).max(100)).max(maxTraceValues).optional(),
   }),
   z.object({
     action: z.literal('pyramidClaim'),
@@ -250,6 +253,9 @@ const Kings = z
       .object({ drinkers: z.array(z.string()), amount: z.number().int(), caught: z.boolean() })
       .strict()
       .nullable(),
+    // Heaven: each racer's S so far, shown live on the TV, and how much of it stayed in the lines once done.
+    traces: z.record(z.string(), z.array(z.number().int().min(0).max(100))),
+    accuracy: z.record(z.string(), z.number().int().min(0).max(100)),
   })
   .strict();
 // Storm Deck. `hand` is only the viewer's own; `sizes` counts everyone's cards.

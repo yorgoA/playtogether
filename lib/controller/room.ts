@@ -61,7 +61,7 @@ export function useRoom(seat:Seat|null,onExpired:()=>void) {
  useEffect(()=>{
   setRoom(null);setError('');setOffline(false);rtt.current=Infinity;if(!seat)return;
   let active=true,timeout:ReturnType<typeof setTimeout>,wait=650;
-  const poll=async()=>{const sentAt=Date.now();try{const {room:r}=await api('/'+seat.code,undefined,seat.token);if(!active)return;accept(r,sentAt);wait=r.phase!=='playing'?650:r.game==='reaction'?250:r.game==='quiz'?400:650;setOffline(false);setError(was=>was===lost?'':was)}
+  const poll=async()=>{const sentAt=Date.now();try{const {room:r}=await api('/'+seat.code,undefined,seat.token);if(!active)return;accept(r,sentAt);wait=r.phase!=='playing'?650:r.game==='reaction'?250:r.game==='quiz'||r.kings?.phase==='race'?400:650;setOffline(false);setError(was=>was===lost?'':was)}
    catch(e){if(!active)return;if(e instanceof RoomError&&[401,403,404,410].includes(e.status)){expire.current();return}setOffline(true)}
    if(active)timeout=setTimeout(poll,wait);
   };poll();const clock=setInterval(()=>setNow(Date.now()),100);
@@ -90,15 +90,16 @@ export function useSignal(room:Room|null,clock:()=>number) {
 }
 // How fast a player taps after this phone shows a Kings Cup race, sent until the server has it.
 export function useRaceTap(seq:number|null,command:(body:Record<string,unknown>)=>Promise<boolean>) {
- const [tap,setTap]=useState<{ms:number}|null>(null),shown=useRef(0);
+ const [tap,setTap]=useState<{ms:number,more:Record<string,unknown>}|null>(null),shown=useRef(0);
  useEffect(()=>{shown.current=performance.now();return ()=>setTap(null)},[seq]);
  useEffect(()=>{
   if(seq===null||!tap)return;
   let active=true;
-  (async()=>{while(active&&!await command({action:'kings',move:'tap',seq,ms:tap.ms}))await new Promise(done=>setTimeout(done,300))})();
+  (async()=>{while(active&&!await command({action:'kings',move:'tap',seq,ms:tap.ms,...tap.more}))await new Promise(done=>setTimeout(done,300))})();
   return ()=>{active=false};
  },[seq,tap,command]);
- return {sending:!!tap,tap(){setTap(was=>was??{ms:Math.max(0,performance.now()-shown.current)})}};
+ // Heaven sends the finished S with its tap.
+ return {sending:!!tap,tap(more:Record<string,unknown>={}){setTap(was=>was??{ms:Math.max(0,performance.now()-shown.current),more})}};
 }
 // Keeps the first reaction tap of a round and sends it until the server has it, so a lost message costs no time.
 export function useTap(room:Room|null,id:string|undefined,command:(body:Record<string,unknown>)=>Promise<boolean>) {
