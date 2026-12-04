@@ -1,4 +1,5 @@
 import { covers, locations, resources, robberTile, tilesOf, type BoardView } from '../../lib/island/board';
+import { perfectTrace } from '../../lib/kings/trace';
 import type { Phone } from './phone';
 
 const over = (phone: Phone) => phone.room?.phase === 'results' || phone.expired;
@@ -162,7 +163,11 @@ export async function playKings(phone: Phone, tapMs = () => 200 + phone.world.ra
         // Like useRaceTap: the tap is sent until the server has it.
         const racing = () =>
           phone.room?.kings?.phase === 'race' && phone.room.kings.seq === b.seq && !over(phone);
-        while (racing() && !phone.room!.kings!.tapped.includes(phone.id) && !(await send('tap', { ms })))
+        while (
+          racing() &&
+          !phone.room!.kings!.tapped.includes(phone.id) &&
+          !(await send('tap', { ms, ...(b.card?.[0] === '7' ? { points: perfectTrace() } : {}) }))
+        )
           await world.sleep(300);
       } else if (b.phase === 'honor' && answered !== b.seq) {
         answered = b.seq;
