@@ -30,8 +30,10 @@ describe('migrations', () => {
   });
   it('refuse a session for a profile that does not exist', () => {
     const sqlite = useDatabase();
-    expect(() => sqlite.prepare("INSERT INTO profile_sessions VALUES ('t', 'missing', 1)").run()).toThrow(
-      /FOREIGN KEY/,
-    );
+    expect(() =>
+      sqlite
+        .prepare("INSERT INTO profile_sessions (token, profile_id, expires) VALUES ('t', 'missing', 1)")
+        .run(),
+    ).toThrow(/FOREIGN KEY/);
   });
 });

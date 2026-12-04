@@ -24,6 +24,10 @@ export const ProfileRequest = z.discriminatedUnion('action', [
   // The signed-in profile's own name and avatar. Names stay unique, ignoring case.
   z.object({ action: z.literal('rename'), name }),
   z.object({ action: z.literal('avatar'), avatar: z.enum(profileAvatars) }),
+  // Signing a TV in from a phone. The TV starts and then claims; a signed-in phone approves the code.
+  z.object({ action: z.literal('pairStart') }),
+  z.object({ action: z.literal('pairApprove'), code: z.string().regex(/^[A-Za-z2-9]{6}$/) }),
+  z.object({ action: z.literal('pairClaim') }),
 ]);
 export type ProfileRequest = z.infer<typeof ProfileRequest>;
 
@@ -32,8 +36,9 @@ export const PublicProfile = z
   .object({ id: z.string(), name: z.string(), avatar: z.string(), adult: z.boolean() })
   .strict();
 export type PublicProfile = z.infer<typeof PublicProfile>;
-// The signed-in profile seen by its owner, who also gets their birth date, read-only.
-export const OwnProfile = PublicProfile.extend({ birthday: z.string().regex(/^\d{4}-\d\d-\d\d$/) }).strict();
+// The signed-in profile seen by its owner, who also gets their birth date, read-only. A TV signed in from a phone
+// is a shared screen, so it never gets the birth date.
+export const OwnProfile = PublicProfile.extend({ birthday: z.string().regex(/^\d{4}-\d\d-\d\d$/).optional() }).strict();
 export type OwnProfile = z.infer<typeof OwnProfile>;
 
 // 200 for GET and POST /api/profile, to the signed-in owner only. `profile` is null when nobody is signed in.
@@ -53,6 +58,12 @@ export const ProgressResponse = z
   })
   .strict();
 export type ProgressResponse = z.infer<typeof ProgressResponse>;
+// pairApprove answers with the phone's own profile. pairClaim answers 202 with `profile: null` while the code
+// waits for a phone, 200 with the TV's new profile once approved, and 410 once the code has expired.
+
+// 200 for pairStart. The TV shows `code` (and a QR code to /pair?code=…) until `expiresAt`, then starts again.
+// The secret that claims the session goes in an HttpOnly cookie, never in the body.
+export const PairStartResponse = z.object({ code: z.string().regex(/^[A-Z2-9]{6}$/), expiresAt: z.number() }).strict();
 
 // 200 for GET /api/after-hours. 403 when the profile is not an adult.
 export const AfterHoursResponse = z

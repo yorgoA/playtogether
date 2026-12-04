@@ -84,6 +84,9 @@ describe('what the screens send is accepted', () => {
     { action: 'deleteAccount', password: 'correct horse' },
     { action: 'rename', name: 'Max' },
     { action: 'avatar', avatar: '🐸' },
+    { action: 'pairStart' },
+    { action: 'pairApprove', code: 'K7QP2M' },
+    { action: 'pairClaim' },
   ])('profile request %j', (body) => fits(ProfileRequest, body));
   it('favourite request', () =>
     fits(ProgressRequest, { action: 'favourite', game: 'quiz', favourite: true }));
