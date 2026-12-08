@@ -11,6 +11,7 @@ import {
   CreateRoomResponse,
   ErrorResponse,
   ProfileRequest,
+  ProgressRequest,
   ProfileResponse,
   RoomCommand,
   RoomResponse,
@@ -64,6 +65,7 @@ describe('what the screens send is accepted', () => {
     ...['addBot', 'start', 'restart', 'pause', 'resume', 'lobby', 'end', 'view'].map((action) => ({
       action,
     })),
+    { action: 'addBot', difficulty: 'hard' },
     { action: 'configure', game: 'reaction' },
     { action: 'configure', rounds: 7 },
     { action: 'claim', id: 'abc', accept: true },
@@ -81,7 +83,14 @@ describe('what the screens send is accepted', () => {
     { action: 'logoutAll' },
     { action: 'changePassword', password: 'correct horse', newPassword: 'another one' },
     { action: 'deleteAccount', password: 'correct horse' },
+    { action: 'rename', name: 'Max' },
+    { action: 'avatar', avatar: '🐸' },
+    { action: 'pairStart' },
+    { action: 'pairApprove', code: 'K7QP2M' },
+    { action: 'pairClaim' },
   ])('profile request %j', (body) => fits(ProfileRequest, body));
+  it('favourite request', () =>
+    fits(ProgressRequest, { action: 'favourite', game: 'quiz', favourite: true }));
 });
 
 describe('malformed requests are refused with the field named', () => {
@@ -228,6 +237,14 @@ describe('what the server sends fits the contract', () => {
     );
     expect(wrong.status).toBe(401);
     fits(ErrorResponse, await wrong.json());
+    fits(
+      ProfileResponse,
+      await (await account(post('/api/profile', { action: 'rename', name: 'Max' }, { cookie }))).json(),
+    );
+    fits(
+      ProfileResponse,
+      await (await account(post('/api/profile', { action: 'avatar', avatar: '🐸' }, { cookie }))).json(),
+    );
     const out = await account(post('/api/profile', { action: 'logout' }, { cookie }));
     fits(ProfileResponse, await out.json());
   });

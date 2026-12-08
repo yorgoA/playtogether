@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { difficulties } from '../bots/rules';
 import { cheerEmoji } from '../quiz/rules';
 
 // The room API, described once. The server checks requests against the command schemas, and the tests check
@@ -15,7 +16,9 @@ export const adultGames: readonly string[] = ['pyramid', 'kings'];
 export const resources = ['timber', 'clay', 'grain', 'wool', 'ore'] as const;
 export const devCards = ['knight', 'roads', 'bounty', 'monopoly', 'victory'] as const;
 export const pieces = ['road', 'settlement', 'city'] as const;
+export { botSeats, difficulties, type Difficulty } from '../bots/rules';
 const Game = z.enum(gameIds);
+const Difficulty = z.enum(difficulties);
 const Resource = z.enum(resources);
 const Piece = z.enum(pieces);
 const DevCard = z.enum(devCards);
@@ -70,7 +73,10 @@ const playerCommands = [
     // A secret the phone makes up, sent again when it repeats a join whose reply it never got.
     // It gives back the same seat, so it must be random and never shown to anyone.
     joinId: z.string().min(16).max(64).optional(),
-    name: z.string().min(1).max(40),
+    // A phone signed in to its profile joins with that profile's name and avatar, and may leave `name` out.
+    // `guest` joins with a nickname instead, even while signed in.
+    name: z.string().min(1).max(40).optional(),
+    guest: z.boolean().optional(),
     avatar: z.string().max(40).optional(),
     color: z.string().max(16).optional(),
   }),
@@ -113,7 +119,8 @@ const playerCommands = [
 const hostCommands = [
   z.object({ action: z.literal('kingsNext'), seq: z.number().int() }),
   z.object({ action: z.literal('pyramidFlip'), index: z.number().int() }),
-  nothing('addBot'),
+  // Normal unless the host picks another level.
+  z.object({ action: z.literal('addBot'), difficulty: Difficulty.optional() }),
   nothing('start'),
   nothing('restart'),
   nothing('pause'),
@@ -131,6 +138,14 @@ const View = nothing('view');
 export const RoomCommand = z.discriminatedUnion('action', [...playerCommands, ...hostCommands, View]);
 export type RoomCommand = z.infer<typeof RoomCommand>;
 
+// ---- Live rooms: GET /api/rooms/:code/live opens a WebSocket ------------------------------------------
+
+// The first message a screen sends on it, within 5 s: its player or host token, kept out of the URL.
+// After that, the screen sends the text `ping` every 10 s and gets `pong` back. A socket that sends no hello is
+// closed with code 4001, one silent for 25 s with 4008 (the player then shows as gone), and every socket with
+// 4004 once the room has ended. A screen that loses its socket opens a new one.
+export const LiveHello = z.object({ token: z.string().max(60) }).strict();
+
 // ---- Responses -----------------------------------------------------------------------------------------
 
 export const ErrorResponse = z.object({ error: z.string() }).strict();
@@ -138,6 +153,8 @@ export const ErrorResponse = z.object({ error: z.string() }).strict();
 const Player = z
   .object({
     bot: z.boolean().optional(),
+    // Bots only.
+    difficulty: Difficulty.optional(),
     standIn: z.boolean().optional(),
     early: z.boolean().optional(),
     id: z.string(),
@@ -148,6 +165,8 @@ const Player = z
     gained: z.number().optional(),
     ready: z.boolean(),
     connected: z.boolean(),
+    // Whether the seat is a signed-in profile. Which profile stays on the server.
+    signedIn: z.boolean(),
     score: z.number(),
     answered: z.boolean(),
   })
@@ -317,6 +336,8 @@ export const RoomSnapshot = z
     code: z.string().length(4),
     game: Game,
     phase: Phase,
+    // True when the room pushes its state over a WebSocket at /api/rooms/:code/live (see `LiveHello`).
+    live: z.boolean(),
     // The rounds chosen in the lobby, plus any tie-break rounds played since.
     rounds: z.number(),
     round: z.number(),
@@ -343,6 +364,8 @@ contenders: z.array(z.string()),
   })
   .strict();
 export type RoomSnapshot = z.infer<typeof RoomSnapshot>;
+// What a live room pushes: the same view a GET returns, each time the room changes, or why it closes.
+export const LiveMessage = z.union([z.object({ room: RoomSnapshot }).strict(), ErrorResponse]);
 
 // 201 for POST /api/rooms. `hostToken` goes only to the host screen that created the room.
 export const CreateRoomResponse = z

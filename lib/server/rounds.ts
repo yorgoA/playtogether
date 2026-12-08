@@ -5,7 +5,7 @@
 export const maxTiebreaks = 3;
 
 export type RoundRoom = {
-  players: { id: string; score: number }[];
+  players: { id: string; score: number; bot?: boolean }[];
   round: number;
   // Chosen in the lobby. Tie-break rounds are counted apart so a rematch keeps the choice.
   rounds: number;
@@ -21,7 +21,7 @@ export const contends = (r: { contenders?: string[] }, id: string) =>
   !r.contenders || r.contenders.includes(id);
 
 // The players tied for first place, or none when one leads. Only contenders count once a tie-break started.
-export function tiedForFirst(r: RoundRoom) {
+function tiedForFirst(r: RoundRoom) {
   const field = r.players.filter((p) => contends(r, p.id));
   const top = Math.max(...field.map((p) => p.score));
   const tied = field.filter((p) => p.score === top);
@@ -31,7 +31,9 @@ export function tiedForFirst(r: RoundRoom) {
 // Called once the last round is over. `playable` is false when the game has nothing left for another round.
 export function addTiebreak(r: RoundRoom, playable = true) {
   const tied = tiedForFirst(r);
-  if (!playable || (r.tiebreaks ?? 0) >= maxTiebreaks || !tied.length) return false;
+  // Nobody should watch bots play up to three rounds: bots tied alone share the win.
+  if (!playable || (r.tiebreaks ?? 0) >= maxTiebreaks || !tied.length || tied.every((p) => p.bot))
+    return false;
   r.tiebreaks = (r.tiebreaks ?? 0) + 1;
   r.contenders = tied.map((p) => p.id);
   return true;

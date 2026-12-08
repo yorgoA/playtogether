@@ -1,7 +1,8 @@
-import type { QuizPower, QuizType, QuizView } from '../contract/rooms';
+import type { Difficulty, QuizPower, QuizType, QuizView } from '../contract/rooms';
 import { crossOutAt, introMs, powerMs, quizPowers, quizTypes, revealMs, suspenseMs } from '../quiz/rules';
+import type { GameModule, MatchContext } from './engine';
 import { GameError } from './games';
-import { contends, maxTiebreaks, totalRounds } from './rounds';
+import { addTiebreak, contends, maxTiebreaks, totalRounds } from './rounds';
 import { ownQuestions, type Question } from './trivia';
 
 export type QuizRound = { theme: string; type: QuizType; text: string; options: string[]; correct: number };
@@ -21,10 +22,22 @@ export type Quiz = {
   picks: Record<string, { value: number; at: number }>;
   // Wrong answers the TV crosses out during the suspense, in order.
   crossed: number[];
+  // Each bot's plan for this question: when it answers, and whether it knows the answer.
+  aims?: Record<string, { at: number; right: boolean }>;
+  // The match is over, where `reveal` is only the round's end.
+  done?: boolean;
 };
-type Seat = { id: string; score: number; gained?: number; answered: boolean };
+type Seat = {
+  bot?: boolean;
+  difficulty?: Difficulty;
+  id: string;
+  score: number;
+  gained?: number;
+  answered: boolean;
+};
 // The parts of a room a quiz works with.
 export type QuizRoom = {
+  phase: 'lobby' | 'playing' | 'paused' | 'results' | 'ended';
   quiz?: Quiz;
   players: Seat[];
   round: number;
@@ -136,6 +149,7 @@ function nextRound(r: QuizRoom, now: number) {
     cost: {},
     picks: {},
     crossed: [],
+    aims: {},
   });
   for (const p of r.players) {
     p.answered = false;
@@ -174,8 +188,22 @@ function cutoff(r: QuizRoom, id: string) {
   const full = quizTypes[roundOf(r).type].ms;
   return r.started + (r.quiz!.rushed.includes(id) ? full / 2 : full);
 }
+// Moments within a stage when the quiz changes by itself: bots choosing a power or answering, and players hit
+// by Time Crunch running out of time before the question does.
+function quizWakes(r: QuizRoom): number[] {
+  const q = r.quiz;
+  if (q?.stage === 'power')
+    return r.players
+      .filter((p) => p.bot && !q.chosen[p.id] && q.hands[p.id]?.length && contends(r, p.id))
+      .map(() => r.started + botPowerMs);
+  if (q?.stage !== 'question') return [];
+  const answers = r.players
+    .filter((p) => p.bot && !p.answered && q.aims?.[p.id])
+    .map((p) => r.started + q.aims![p.id].at);
+  return [...q.rushed.map((id) => cutoff(r, id)), ...answers];
+}
 // Skips the wait once everyone who is still here has acted.
-export function hurryQuiz(r: QuizRoom, here: (p: Seat) => boolean, now: number) {
+function hurryQuiz(r: QuizRoom, here: (p: Seat) => boolean, now: number) {
   const q = r.quiz!;
   const waiting = r.players.filter((p) => here(p) && contends(r, p.id));
   if (!waiting.length) return;
@@ -187,6 +215,7 @@ export function hurryQuiz(r: QuizRoom, here: (p: Seat) => boolean, now: number) 
 function toQuestion(r: QuizRoom, now: number) {
   playPowers(r);
   enter(r, 'question', now, quizTypes[roundOf(r).type].ms);
+  planBots(r);
 }
 function toSuspense(r: QuizRoom, now: number) {
   const q = r.quiz!;
@@ -240,7 +269,7 @@ function earnings(r: QuizRoom): Record<string, number> {
 }
 
 // Moves on when time is up. Returns false when nothing happened, or 'over' after the last round.
-export function advanceQuiz(r: QuizRoom, here: (p: Seat) => boolean, now: number): boolean | 'over' {
+function advanceQuiz(r: QuizRoom, here: (p: Seat) => boolean, now: number): boolean | 'over' {
   const q = r.quiz!;
   if (now < r.deadline) {
     // Everyone still to answer may have run out of time under Time Crunch.
@@ -266,7 +295,7 @@ export function advanceQuiz(r: QuizRoom, here: (p: Seat) => boolean, now: number
   return true;
 }
 
-export function choosePower(r: QuizRoom, id: string, command: Record<string, unknown>) {
+function choosePower(r: QuizRoom, id: string, command: Record<string, unknown>) {
   const q = r.quiz!;
   if (r.round > r.rounds) throw new GameError('There are no powers in a tie-break.', 409);
   if (q.stage !== 'power' || command.round !== r.round)
@@ -284,7 +313,7 @@ export function choosePower(r: QuizRoom, id: string, command: Record<string, unk
   q.chosen[id] = { power, target: quizPowers[power].target ? target : undefined };
 }
 
-export function answerQuiz(r: QuizRoom, p: Seat, command: Record<string, unknown>, now: number) {
+function answerQuiz(r: QuizRoom, p: Seat, command: Record<string, unknown>, now: number) {
   const q = r.quiz!;
   if (q.stage !== 'question' || command.round !== r.round) throw new GameError('This round is closed.', 409);
   if (!contends(r, p.id)) throw new GameError('Only the players tied for first play the tie-break.', 403);
@@ -338,3 +367,116 @@ export function quizView(r: QuizRoom, viewer: string | undefined, host: boolean,
     correct: host && reveal ? round.correct : null,
   };
 }
+
+// How often a bot knows the answer (otherwise it guesses), and when it answers, as a share of the time.
+const botSkill: Record<Difficulty, { right: number; from: number; to: number }> = {
+  easy: { right: 0.3, from: 0.45, to: 0.85 },
+  normal: { right: 0.55, from: 0.3, to: 0.65 },
+  hard: { right: 0.8, from: 0.15, to: 0.4 },
+};
+// How far into the power stage bots choose, so the table sees them think.
+export const botPowerMs = 2500;
+const pick = <T>(list: readonly T[]) => list[Math.floor(Math.random() * list.length)];
+
+// Easy keeps its powers. Normal plays one a round in three, never at a player. Hard plays one every round,
+// aiming at the leader, but no 50:50: it mostly knows the answer, so the cost would be wasted.
+function botPower(r: QuizRoom, id: string, level: Difficulty) {
+  const hand = r.quiz!.hands[id] ?? [];
+  const others = r.players.filter((p) => p.id !== id);
+  const usable = hand.filter((p) =>
+    level === 'hard' ? p !== 'half' && (!quizPowers[p].target || others.length) : !quizPowers[p].target,
+  );
+  if (level === 'easy' || !usable.length || (level === 'normal' && Math.random() >= 1 / 3))
+    return { power: null };
+  const power = pick(usable);
+  const leader = others.reduce((a, b) => (b.score > a.score ? b : a), others[0]);
+  return quizPowers[power].target ? { power, target: leader.id } : { power };
+}
+
+// Rolled once, when the question starts, so the plan is saved with the room and holds on every request.
+function planBots(r: QuizRoom) {
+  const q = r.quiz!;
+  const { ms } = quizTypes[roundOf(r).type];
+  q.aims = {};
+  for (const p of r.players) {
+    if (!p.bot || !contends(r, p.id)) continue;
+    const skill = botSkill[p.difficulty ?? 'normal'];
+    q.aims[p.id] = {
+      at: Math.round(ms * (skill.from + Math.random() * (skill.to - skill.from))),
+      right: Math.random() < skill.right,
+    };
+  }
+}
+
+// Plays for the bots whose moment has come. Returns whether one acted. Bystanders sit out a tie-break.
+function quizBots(r: QuizRoom, bots: Record<string, Difficulty>, now: number) {
+  const q = r.quiz!;
+  let acted = false;
+  for (const p of r.players) {
+    const level = bots[p.id];
+    if (!level || !contends(r, p.id)) continue;
+    if (q.stage === 'power' && !q.chosen[p.id] && q.hands[p.id]?.length && now >= r.started + botPowerMs) {
+      choosePower(r, p.id, { round: r.round, ...botPower(r, p.id, level) });
+      acted = true;
+    } else if (q.stage === 'question' && !p.answered) {
+      const aim = q.aims?.[p.id];
+      if (!aim) continue;
+      const at = r.started + aim.at;
+      if (now < at || at >= cutoff(r, p.id)) continue;
+      const { correct } = roundOf(r);
+      const allowed = [0, 1, 2, 3].filter((i) => !q.removed[p.id]?.includes(i));
+      // Smoke hides answers from bots too: one that cannot see the right one guesses, like one that never knew.
+      const knows = aim.right && !q.smoked[p.id]?.includes(correct);
+      const value = knows ? correct : pick(allowed);
+      answerQuiz(r, p, { round: r.round, value }, at);
+      acted = true;
+    }
+  }
+  return acted;
+}
+
+const here = (ctx: MatchContext) => (p: Seat) => ctx.connected.includes(p.id);
+
+// Rounds of one question each, with powers, bots and tie-breaks on a timer. Answers come as `input` and powers
+// as `quizPower`. The round, its clock and the players' answers and scores sit on the room, where the screens
+// read them, so this game gets the room and keeps the clock itself: answers are timed from `started`.
+export const quizModule: GameModule<Quiz, ReturnType<typeof quizView>, QuizRoom> = {
+  game: 'quiz',
+  action: ['input', 'quizPower'],
+  key: 'quiz',
+  ownClock: true,
+  start(_players, ctx, r) {
+    startQuiz(r, ctx.questions ?? [], ctx.now);
+    return r.quiz!;
+  },
+  move(_q, playerId, command, ctx, r) {
+    if (command.action === 'quizPower') choosePower(r, playerId, command);
+    else
+      answerQuiz(
+        r,
+        r.players.find((p) => p.id === playerId)!,
+        command,
+        ctx.now,
+      );
+    hurryQuiz(r, here(ctx), ctx.now);
+  },
+  wake: (_q, r) => [r.deadline, ...quizWakes(r)],
+  // Bots act first, so an answer planned before the deadline still counts.
+  tick(q, ctx, r) {
+    const acted = quizBots(r, ctx.bots, ctx.now);
+    if (acted) hurryQuiz(r, here(ctx), ctx.now);
+    const moved = advanceQuiz(r, here(ctx), ctx.now);
+    if (moved !== 'over') return acted || moved;
+    // A tie-break needs a spare question. Rooms from before tie-breaks have none.
+    if (addTiebreak(r, !!q.rounds[r.round])) advanceQuiz(r, here(ctx), ctx.now);
+    else q.done = true;
+    return true;
+  },
+  resume(q, ms) {
+    if (q.stage === 'question') for (const pick of Object.values(q.picks)) pick.at += ms;
+  },
+  leave: (_q, _id, ctx, r) => hurryQuiz(r, here(ctx), ctx.now),
+  over: (q) => !!q.done,
+  score: (_q, playerId, r) => r.players.find((p) => p.id === playerId)?.score ?? 0,
+  view: (_q, viewer, r) => quizView(r, viewer.id, viewer.host, viewer.clock),
+};

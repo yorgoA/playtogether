@@ -1,42 +1,41 @@
-import { advanceDuel, bangWhenAllShot, duelView, leaveDuel, rearm, startDuel, type Duel } from './duel';
+import { duelModule, type Duel } from './duel';
 import { roundChoices } from '../quiz/rounds';
 import { GameError, games, type Game } from './games';
-import { advanceQuiz, answerQuiz, choosePower, hurryQuiz, quizView, startQuiz, type Quiz } from './quiz';
+import { quizModule, type Quiz } from './quiz';
 import type { Question } from './trivia';
-import { gameIds, type RoomSnapshot } from '../contract';
-import { claimPyramid, flipPyramid, newPyramid, pyramidView, resolvePyramid, type Pyramid } from './pyramid';
-import {
-  kingsMove,
-  kingsOver,
-  kingsView,
-  leaveKings,
-  newKings,
-  nextKings,
-  resumeKings,
-  settleRace,
-  type Kings,
-} from './kings';
+import { botSeats, gameIds, type Difficulty, type RoomSnapshot } from '../contract';
+import { botColors, botLevel, botName } from './bots';
+import { pyramidModule, type Pyramid } from './pyramid';
+import { kingsModule, type Kings } from './kings';
 import { stormModule, type Storm } from './storm';
 import {
   clearMatch,
+  endMatch,
   leaveMatch,
+  matchWakes,
+  hostMatch,
+  idleMatch,
   playMatch,
+  playsWith,
+  resumeMatch,
   startMatch,
   tickMatch,
   viewMatch,
   type MatchContext,
 } from './engine';
-import { activeModule, moduleForAction, moduleForGame, modules } from './modules';
-import { addTiebreak, totalRounds } from './rounds';
-import { bankLeft, islandMove, startIsland, totalPoints } from './island';
-import { active, goal, handSize, pointsFor, resources, type Island } from '../island/board';
-import { botMove } from './island-bot';
+import { activeModule, moduleForAction, moduleForGame, moduleForHostAction, modules } from './modules';
+import { totalRounds } from './rounds';
+import type { Island } from '../island/board';
+import { settlersModule } from './settlers';
 type Player = {
   bot?: boolean;
+  difficulty?: Difficulty;
   // What the phone called its join, so repeating it gives back this seat. As secret as the token.
   joinId?: string;
   // A bot is playing this disconnected player's seat until they return.
   standIn?: boolean;
+  // The profile this seat plays as, never sent to any screen. Only that profile can take the seat back.
+  profileId?: string;
   id: string;
   token: string;
   name: string;
@@ -76,18 +75,24 @@ export type Room = {
     seen: number;
     refused?: boolean;
   }[];
+  // Kept by a Durable Object, which pushes every change over a WebSocket.
+  live?: boolean;
   botAt?: number;
   island?: Island;
   pyramid?: Pyramid;
   kings?: Kings;
   storm?: Storm;
   revealing?: boolean;
+  // The match ended because players left or were removed, not by playing it out.
+  endedEarly?: boolean;
   started: number;
   deadline: number;
   signalAt: number;
   pausedAt: number;
 };
 type Command = Record<string, unknown>;
+// The profile a phone is signed in to when it joins, read by the server from its session, never from the command.
+export type Joiner = { id: string; name: string; avatar: string };
 const connected = (p: Player, now: number) => !!p.bot || now - p.lastSeen < 25000;
 // A request for a seat goes away once its phone stops repeating it for this long.
 const claimMs = 25000;
@@ -109,6 +114,7 @@ const openClaims = (r: Room, now: number) =>
 const context = (r: Room, now: number): MatchContext => ({
   now,
   connected: r.players.filter((p) => connected(p, now)).map((p) => p.id),
+  bots: Object.fromEntries(r.players.filter((p) => p.bot).map((p) => [p.id, p.difficulty ?? 'normal'])),
 });
 // Phones learn the signal before it fires, so every screen can show it together. Long enough for a slow
 // phone to lose a message and ask again, and shorter than the shortest wait (2 s).
@@ -116,10 +122,6 @@ const signalLeadMs = 1800;
 // How long a reaction stays on the TV, and how often one phone can send one.
 const cheerMs = 4000;
 const cheerGapMs = 700;
-// Nobody reacts faster than this, so a quicker tap was a guess.
-const fastestReactionMs = 80;
-// Most of a late tap's delay we accept as network time: enough to lose a message twice on a slow phone.
-const networkAllowanceMs = 3000;
 function gameId(value: unknown): Game {
   const game = gameIds.find((id) => id === value);
   if (game) return game;
@@ -149,58 +151,47 @@ export function newRoom(code: string, body: Command): Room {
     pausedAt: 0,
   };
 }
-function playIsland(r: Room, p: Player, command: Command, now: number) {
-  const board = r.island!;
-  islandMove(board, p.id, p.name, command);
-  // One move can change several scores, such as taking the longest road from someone.
-  for (const player of r.players) player.score = pointsFor(board, player.id);
-  if (totalPoints(board, active(board)) >= goal) {
-    r.phase = 'results';
-    for (const player of r.players) player.score = totalPoints(board, player.id);
-  }
-  r.botAt = now + 1150;
-}
-function advanceBots(r: Room, now: number) {
-  const board = r.island;
-  if (!board || r.phase !== 'playing' || now < (r.botAt ?? 0)) return false;
-  for (const p of r.players) {
-    if (!p.bot && !p.standIn) continue;
-    const move = botMove(board, p.id);
-    if (move) {
-      playIsland(r, p, { ...move, revision: board.revision }, now);
-      return true;
+// How long a room lives after its last change.
+export const roomTtlMs = 24 * 60 * 60 * 1000;
+// Whether a token opens this room: the host's, or a player's.
+export const knows = (r: Room, token: string) =>
+  !!token && (token === r.hostToken || r.players.some((p) => p.token === token));
+// Marks the players behind these tokens as still here, like a request from their phone would. Returns whether
+// that changed anything worth saving: a phone's own requests refresh it at most every 6.5 s too.
+export function stillHere(r: Room, tokens: string[], now: number) {
+  let changed = false;
+  for (const p of r.players)
+    if (tokens.includes(p.token) && now - p.lastSeen >= 6500) {
+      p.lastSeen = now;
+      changed = true;
     }
-  }
-  return false;
+  return changed;
 }
-function drink(r: Room, poured: ReturnType<typeof kingsMove>) {
-  for (const p of r.players) if (poured?.drinkers.includes(p.id)) p.score -= poured.amount;
+// Moves the room on to `now` with no player acting: deadlines, bots and races. Returns whether it changed.
+export function tick(r: Room, now: number) {
+  const moved = advance(r, now);
+  return idle(r, now) || moved;
+}
+// The next moment `tick` would change the room by itself, or null when only a player can move it on.
+export function nextWake(r: Room, now: number): number | null {
+  const engine = activeModule(r);
+  if (r.phase !== 'playing' || !engine) return null;
+  // Anything already due was handled by the tick that came before.
+  const due = matchWakes(engine, r, context(r, now)).filter((t) => t > now);
+  return due.length ? Math.min(...due) : null;
 }
 function advance(r: Room, now: number) {
   const engine = activeModule(r);
-  if (engine) return tickMatch(engine, r, context(r, now));
-  if (r.phase === 'playing' && r.kings) {
-    const poured = settleRace(r.kings, now);
-    drink(r, poured);
-    return !!poured;
-  }
-  if (r.phase !== 'playing') return false;
-  const moved = r.quiz
-    ? advanceQuiz(r, (p) => connected(p as Player, now), now)
-    : r.duel
-      ? advanceDuel(r, now)
-      : false;
-  if (moved === 'over') {
-    // A quiz needs a spare question for the extra round. Rooms from before tie-breaks have none.
-    if (addTiebreak(r, !r.quiz || !!r.quiz.rounds[r.round])) return advance(r, now);
-    r.phase = 'results';
-    r.deadline = 0;
-    return true;
-  }
-  return moved;
+  return engine ? tickMatch(engine, r, context(r, now)) : false;
+}
+// What the game does by itself between commands: on a wake or a screen's refresh, never before a command.
+function idle(r: Room, now: number) {
+  const engine = activeModule(r);
+  return engine ? idleMatch(engine, r, context(r, now)) : false;
 }
 function lobby(r: Room) {
   r.revealing = false;
+  delete r.endedEarly;
   r.phase = 'lobby';
   r.round = 0;
   delete r.tiebreaks;
@@ -208,11 +199,6 @@ function lobby(r: Room) {
   delete r.claims;
   r.deadline = 0;
   r.signalAt = 0;
-  delete r.quiz;
-  delete r.duel;
-  delete r.island;
-  delete r.pyramid;
-  delete r.kings;
   for (const m of modules) clearMatch(m, r);
   r.players.forEach((p) => {
     p.answered = false;
@@ -227,20 +213,27 @@ function clearStandIns(r: Room) {
     p.standIn = undefined;
   });
 }
-function reactionTime(command: Command, now: number, signal: number): number | null {
-  const elapsed = now - signal;
-  if (command.early === true || elapsed < 0) return null;
-  const reported = command.reactionMs;
-  if (typeof reported !== 'number' || !Number.isFinite(reported)) throw new GameError('Invalid reaction.');
-  const ms = Math.round(Math.max(reported, elapsed - networkAllowanceMs));
-  return ms < fastestReactionMs ? null : ms;
-}
 function removePlayer(r: Room, p: Player, now: number) {
-  r.players = r.players.filter((other) => p !== other);
+  const before = r.phase;
   r.claims = r.claims?.filter((c) => c.seat !== p.id);
+  dropPlayer(r, p, now);
+  if (before !== 'results' && r.phase === 'results') r.endedEarly = true;
+}
+function dropPlayer(r: Room, p: Player, now: number) {
+  r.players = r.players.filter((other) => p !== other);
   if (r.phase !== 'playing' && r.phase !== 'paused') return;
   if (!r.players.length) {
     lobby(r);
+    return;
+  }
+  // Bots never play on alone: once no phone is left, the match ends with the scores as they stand.
+  if (!r.players.some((other) => !other.bot)) {
+    const engine = activeModule(r);
+    if (engine) endMatch(engine, r);
+    else {
+      r.phase = 'results';
+      r.deadline = 0;
+    }
     return;
   }
   if (r.contenders) {
@@ -252,28 +245,10 @@ function removePlayer(r: Room, p: Player, now: number) {
       return;
     }
   }
-  if (r.pyramid) {
-    const claim = r.pyramid.claim;
-    if (claim && (claim.from === p.id || claim.to === p.id)) r.pyramid.claim = null;
-    if (r.players.length < 2) r.phase = 'results';
-    return;
-  }
-  if (r.kings) {
-    leaveKings(r.kings, p.id);
-    if (r.players.length < 2 || kingsOver(r.kings)) r.phase = 'results';
-    return;
-  }
   // While paused, the deadline moves forward on resume.
   const at = r.phase === 'paused' ? r.pausedAt : now;
   const engine = activeModule(r);
-  if (engine) {
-    leaveMatch(engine, r, p.id, context(r, at));
-    return;
-  }
-  if (r.duel) {
-    leaveDuel(r, p.id, at);
-    if (r.players.length < 2) r.phase = 'results';
-  } else if (r.quiz) hurryQuiz(r, (other) => connected(other as Player, at), at);
+  if (engine) leaveMatch(engine, r, p.id, context(r, at));
 }
 function start(r: Room, now: number, questions: Question[]) {
   const { name, minPlayers, maxPlayers } = games[r.game];
@@ -285,35 +260,12 @@ function start(r: Room, now: number, questions: Question[]) {
   lobby(r);
   r.phase = 'playing';
   const engine = moduleForGame(r.game);
-  if (engine) {
-    startMatch(engine, r, context(r, now));
-    return;
-  }
-  if (r.game === 'pyramid') {
-    r.pyramid = newPyramid(r.players.map((p) => p.id));
-    return;
-  }
-  if (r.game === 'kings') {
-    r.kings = newKings(r.players.map((p) => p.id));
-    return;
-  }
-  if (r.game === 'quiz') startQuiz(r, questions, now);
-  if (r.game === 'reaction') startDuel(r, now);
-  if (r.game === 'settlers') {
-    const used = new Set<string>();
-    for (const p of r.players) {
-      if (used.has(p.color.toLowerCase()))
-        p.color = ['#bc96ff', '#ffae65', '#69dafa', '#c3f76a'].find((c) => !used.has(c))!;
-      used.add(p.color.toLowerCase());
-    }
-    r.botAt = now + 1150;
-    r.island = startIsland(r.players.map((p) => p.id));
-  }
+  if (engine) startMatch(engine, r, { ...context(r, now), questions });
 }
 // What a command changed, and what a join answers besides the room: the seat, or that the host has yet to agree.
 type Mutation = { dirty: boolean; extras: Record<string, string>; pending?: boolean };
-// Mid-match, a seat may hold a hidden hand, so it moves to another phone only once the host agrees. The phone
-// repeats its join with the same id until then, and gets the seat back through it.
+// Mid-match, a guest's seat may hold a hidden hand, so it moves to another phone only once the host agrees. The
+// phone repeats its join with the same id until then, and gets the seat back through it.
 function claimSeat(r: Room, seat: Player, joinId: string | undefined, avatar: string, now: number): Mutation {
   if (!joinId) throw new GameError('Ask the host to let you back in.', 409);
   // One open request per phone: asking for another seat replaces the one before.
@@ -348,45 +300,63 @@ export function mutate(
   token: string,
   now: number,
   questions: Question[] = [],
+  joiner?: Joiner,
 ): Mutation {
   const { action } = command;
   let dirty = advance(r, now);
   const extras: Record<string, string> = {};
   if (action === 'join') {
     const joinId = typeof command.joinId === 'string' ? command.joinId : undefined;
-    const wanted = typeof command.name === 'string' ? command.name.trim().toLowerCase() : '';
-    // In the lobby, the join id alone gives the seat back, even under a corrected nickname. Mid-match, a phone
-    // asking for another seat than the one its join id holds makes a new request.
+    const profile = command.guest === true ? undefined : joiner;
+    const wanted = profile
+      ? profile.name.toLowerCase()
+      : typeof command.name === 'string'
+        ? command.name.trim().toLowerCase()
+        : '';
+    // The same phone repeating a join. In the lobby its join id alone gives the seat back, even under a corrected
+    // nickname. Mid-match, a phone asking for another seat than the one its join id holds makes a new request. A
+    // profile's seat is found by the profile, as its name may have changed since.
     const again = joinId
       ? r.players.find(
-          (p) => p.joinId === joinId && (r.phase === 'lobby' || !wanted || p.name.toLowerCase() === wanted),
+          (p) =>
+            p.joinId === joinId &&
+            (r.phase === 'lobby' ||
+              (profile ? p.profileId === profile.id : !wanted || p.name.toLowerCase() === wanted)),
         )
       : undefined;
     if (again && r.phase !== 'ended') {
-      // The same phone repeating a join. Both replies carry the same token, so either one works.
+      // Both replies carry the same token, so either one works.
       again.lastSeen = now;
       again.standIn = undefined;
       return { dirty: true, extras: { playerId: again.id, playerToken: again.token } };
     }
-    const dropped = r.players.find((p) => p.name.toLowerCase() === wanted && !connected(p, now));
-    // A refusal answers that join id for the seat it asked for, under its nickname, even once the seat went to
-    // another phone. It lasts 25 s, or less when a full room makes way for new requests. The phone asks again
+    // A signed-in seat comes back to its own profile only, so a guest cannot play as someone's profile.
+    const dropped = r.players.find((p) =>
+      profile ? p.profileId === profile.id : !p.profileId && p.name.toLowerCase() === wanted,
+    );
+    if (dropped && profile && connected(dropped, now))
+      throw new GameError('You are already playing in this room on another phone.', 409);
+    // A refusal answers that guest join id for the seat it asked for, under its nickname, even once the seat went
+    // to another phone. It lasts 25 s, or less when a full room makes way for new requests. The phone asks again
     // with a new id.
-    const refused = joinId
-      ? freshClaims(r, now).some(
-          (c) =>
-            c.joinId === joinId &&
-            c.refused &&
-            r.players.find((p) => p.id === c.seat)?.name.toLowerCase() === wanted,
-        )
-      : false;
+    const refused =
+      !profile &&
+      !!joinId &&
+      freshClaims(r, now).some(
+        (c) =>
+          c.joinId === joinId &&
+          c.refused &&
+          r.players.find((p) => p.id === c.seat)?.name.toLowerCase() === wanted,
+      );
     if (refused) throw new GameError('The host did not give you this seat.', 403);
-    if (dropped && r.phase !== 'lobby' && r.phase !== 'ended') {
+    // Mid-match, a guest only gets a quiet seat back once the host agrees. A signed-in player gets theirs at once,
+    // on any phone: only their own profile can ask for it.
+    if (dropped && !profile && !connected(dropped, now) && r.phase !== 'lobby' && r.phase !== 'ended') {
       const avatar = textField(command.avatar ?? '🎮', 32, 'avatar');
       const claimed = claimSeat(r, dropped, joinId, avatar, now);
       return { ...claimed, dirty: dirty || claimed.dirty };
     }
-    if (dropped && r.phase === 'lobby') {
+    if (dropped && !connected(dropped, now) && r.phase !== 'ended') {
       // A fresh token moves the seat to this phone; the old one stops working.
       dropped.token = crypto.randomUUID();
       dropped.joinId = joinId;
@@ -396,10 +366,14 @@ export function mutate(
     }
     if (r.phase !== 'lobby') throw new GameError('This room is no longer accepting players.', 409);
     if (r.players.length >= games[r.game].maxPlayers) throw new GameError('This room is full.', 409);
-    const name = textField(command.name, 20, 'nickname');
+    const name = profile ? profile.name : textField(command.name, 20, 'nickname');
     if (r.players.some((p) => p.name.toLowerCase() === name.toLowerCase()))
-      throw new GameError('That nickname is already in the room.');
-    const avatar = textField(command.avatar ?? '🎮', 32, 'avatar');
+      throw new GameError(
+        profile
+          ? 'Someone here already goes by your name. Join as a guest with another one.'
+          : 'That nickname is already in the room.',
+      );
+    const avatar = profile ? profile.avatar : textField(command.avatar ?? '🎮', 32, 'avatar');
     const color = command.color ?? '#A783FF';
     if (typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color))
       throw new GameError('Choose a player color.');
@@ -409,6 +383,7 @@ export function mutate(
       id,
       token: playerToken,
       joinId,
+      profileId: profile?.id,
       name,
       avatar,
       color,
@@ -430,7 +405,7 @@ export function mutate(
     player.standIn = undefined;
     dirty = true;
   }
-  if (action === 'view') return { dirty: advanceBots(r, now) || dirty, extras };
+  if (action === 'view') return { dirty: idle(r, now) || dirty, extras };
   if (r.phase === 'ended') throw new GameError('The host has ended this room.', 410);
   const engine = moduleForAction(action);
   if (action === 'cheer' && player) {
@@ -446,36 +421,6 @@ export function mutate(
     if (r.phase !== 'lobby' || typeof command.ready !== 'boolean')
       throw new GameError('Ready status can be set in the lobby.');
     player.ready = command.ready;
-  } else if (action === 'island' && player) {
-    if (!r.island || r.phase !== 'playing')
-      throw new GameError(r.phase === 'paused' ? 'The game is paused.' : 'The match is not active.', 409);
-    playIsland(r, player, command, now);
-  } else if ((action === 'pyramidClaim' || action === 'pyramidReply') && player) {
-    if (!r.pyramid || r.phase !== 'playing') throw new GameError('Pyramid is not active.', 409);
-    if (action === 'pyramidClaim') {
-      claimPyramid(
-        r.pyramid,
-        player.id,
-        command.target,
-        command.slot,
-        command.index,
-        r.players.filter((p) => connected(p, now)).map((p) => p.id),
-      );
-    } else {
-      const outcome = resolvePyramid(r.pyramid, player.id, command.call === true, command.index);
-      r.players.find((p) => p.id === outcome.loser)!.score -= outcome.points;
-    }
-  } else if (action === 'kings' && player) {
-    if (!r.kings || r.phase !== 'playing') throw new GameError('Kings Cup is not active.', 409);
-    const poured = kingsMove(
-      r.kings,
-      player.id,
-      command,
-      r.players.filter((p) => connected(p, now)).map((p) => p.id),
-      now,
-    );
-    drink(r, poured);
-    if (kingsOver(r.kings)) r.phase = 'results';
   } else if (engine && player) {
     playMatch(engine, r, player.id, command, context(r, now));
   } else if (action === 'input' && player) {
@@ -484,41 +429,27 @@ export function mutate(
     if (r.game === 'pyramid') throw new GameError('Use the Pyramid controls.');
     if (r.game === 'kings') throw new GameError('Use the Kings Cup controls.');
     if (r.phase !== 'playing' || command.round !== r.round) throw new GameError('This round is closed.', 409);
-    if (r.quiz) {
-      answerQuiz(r, player, command, now);
-      hurryQuiz(r, (p) => connected(p as Player, now), now);
-    } else if (r.duel) {
-      if (r.revealing || command.draw !== r.duel.draw) throw new GameError('This draw is over.', 409);
-      if (!r.duel.alive.includes(player.id)) throw new GameError('You are out of this round.', 409);
-      if (player.answered) return { dirty, extras };
-      const ms = reactionTime(command, now, r.signalAt);
-      if (ms === null) player.early = true;
-      else player.reactionMs = ms;
-      player.answered = true;
-      bangWhenAllShot(r, now);
-    }
-  } else if (action === 'quizPower' && player) {
-    if (!r.quiz || r.phase !== 'playing') throw new GameError('The quiz is not active.', 409);
-    choosePower(r, player.id, command);
-    hurryQuiz(r, (p) => connected(p as Player, now), now);
+    const own = moduleForGame(r.game);
+    if (own && playsWith(own, action)) playMatch(own, r, player.id, command, context(r, now));
+  } else if (host && moduleForHostAction(action)) {
+    hostMatch(moduleForHostAction(action)!, r, command, context(r, now));
   } else if (host) {
     switch (action) {
       case 'addBot': {
-        if (r.game !== 'settlers' || r.phase !== 'lobby')
-          throw new GameError('Add bots in the Island Settlers lobby.');
-        if (r.players.length >= 4 || r.players.filter((p) => p.bot).length >= 3)
+        const seats = botSeats[r.game];
+        if (!seats) throw new GameError(games[r.game].name + ' has no bots yet.');
+        if (r.phase !== 'lobby') throw new GameError('Add bots in the lobby.');
+        if (r.players.length >= games[r.game].maxPlayers || r.players.filter((p) => p.bot).length >= seats)
           throw new GameError('No bot seat available.');
-        let n = 1;
-        while (r.players.some((p) => p.name.toLowerCase() === 'bot ' + n)) n++;
+        const difficulty = botLevel(command.difficulty);
         r.players.push({
           id: crypto.randomUUID(),
           token: crypto.randomUUID(),
           bot: true,
-          name: 'Bot ' + n,
+          difficulty,
+          name: botName(r.players.map((p) => p.name)),
           avatar: '🤖',
-          color: ['#bc96ff', '#ffae65', '#69dafa', '#c3f76a'].find(
-            (c) => !r.players.some((p) => p.color === c),
-          )!,
+          color: botColors.find((c) => !r.players.some((p) => p.color === c)) ?? botColors[0],
           ready: true,
           lastSeen: now,
           score: 0,
@@ -548,16 +479,6 @@ export function mutate(
           throw new GameError('A match is already in progress.');
         start(r, now, questions);
         break;
-      case 'pyramidFlip':
-        if (!r.pyramid || r.phase !== 'playing') throw new GameError('Pyramid is not active.', 409);
-        if (flipPyramid(r.pyramid, command.index)) r.phase = 'results';
-        break;
-      case 'kingsNext':
-        if (!r.kings || r.phase !== 'playing' || command.seq !== r.kings.seq)
-          throw new GameError('The table has moved on.', 409);
-        nextKings(r.kings);
-        if (kingsOver(r.kings)) r.phase = 'results';
-        break;
       case 'restart':
         start(r, now, questions);
         break;
@@ -572,11 +493,8 @@ export function mutate(
         r.started += delta;
         r.deadline += delta;
         if (r.signalAt) r.signalAt += delta;
-        if (r.quiz)
-          for (const pick of Object.values(r.quiz.picks)) if (r.quiz.stage === 'question') pick.at += delta;
-        // A fresh signal keeps resuming from giving away the moment.
-        if (r.duel) rearm(r, now);
-        if (r.kings) resumeKings(r.kings, delta);
+        const engine = activeModule(r);
+        if (engine) resumeMatch(engine, r, delta, context(r, now));
         r.phase = 'playing';
         break;
       }
@@ -636,39 +554,24 @@ export function mutate(
 export function snapshot(r: Room, now: number, token = ''): RoomSnapshot {
   const viewer = r.players.find((p) => p.token === token);
   const host = !!token && token === r.hostToken;
-  const board = r.island;
-  const island = board
-    ? (({ hands, deck, dev, ...publicBoard }) => ({
-        ...publicBoard,
-        hand: viewer ? hands[viewer.id] : undefined,
-        // An offer saved before offers could hold several cards.
-        offer: typeof publicBoard.offer?.give === 'string' ? null : publicBoard.offer,
-        bankEmpty: resources.filter((k) => !bankLeft(board)[k]),
-        // How many cards everyone holds is public; which ones is not.
-        handSizes: Object.fromEntries(Object.entries(hands).map(([id, hand]) => [id, handSize(hand)])),
-        devHand: viewer && (dev?.[viewer.id] ?? []),
-        devSizes: Object.fromEntries(Object.keys(hands).map((id) => [id, dev?.[id]?.length ?? 0])),
-        deckLeft: deck?.length ?? 0,
-      }))(board)
-    : undefined;
   const clock = r.phase === 'paused' ? r.pausedAt : now;
   const signalAt = r.signalAt && clock >= r.signalAt - signalLeadMs ? r.signalAt : null;
-  const quiz =
-    r.quiz && (r.phase === 'playing' || r.phase === 'paused')
-      ? quizView(r, viewer?.id, host, clock)
-      : undefined;
+  const who = { id: viewer?.id, host, clock };
+  // The quiz shows only during the match: its results are the scores.
+  const quiz = r.phase === 'playing' || r.phase === 'paused' ? viewMatch(quizModule, r, who) : undefined;
   // Who shot when stays secret until the smoke clears.
   const shotsShown = !r.duel || !!r.revealing;
   return {
-    island,
-    pyramid: r.pyramid ? pyramidView(r.pyramid, viewer?.id) : undefined,
-    kings: r.kings ? kingsView(r.kings) : undefined,
-    storm: viewMatch(stormModule, r, { id: viewer?.id, host }),
+    island: viewMatch(settlersModule, r, who),
+    pyramid: viewMatch(pyramidModule, r, who),
+    kings: viewMatch(kingsModule, r, who),
+    storm: viewMatch(stormModule, r, who),
     quiz: quiz?.view,
-    duel: r.duel ? duelView(r.duel) : undefined,
+    duel: viewMatch(duelModule, r, who),
     code: r.code,
     game: r.game,
     phase: r.phase,
+    live: !!r.live,
     rounds: totalRounds(r),
     round: r.round,
     // Only tie-breaks take a match past the rounds chosen in the lobby, where the round is 0.
@@ -681,12 +584,13 @@ export function snapshot(r: Room, now: number, token = ''): RoomSnapshot {
     revealing: Boolean(r.revealing),
     correct: quiz?.correct ?? null,
     question: quiz?.question ?? null,
+    claims: host ? openClaims(r, now).map(({ id, seat, avatar, code }) => ({ id, seat, avatar, code })) : [],
     cheers: (r.cheers ?? [])
       .filter((c) => now - c.at < cheerMs)
       .map(({ n, from, emoji }) => ({ n, from, emoji })),
-    claims: host ? openClaims(r, now).map(({ id, seat, avatar, code }) => ({ id, seat, avatar, code })) : [],
     players: r.players.map((p) => ({
       bot: p.bot,
+      difficulty: p.difficulty,
       standIn: p.standIn,
       early: shotsShown || p === viewer ? p.early : undefined,
       id: p.id,
@@ -697,6 +601,7 @@ export function snapshot(r: Room, now: number, token = ''): RoomSnapshot {
       gained: p.gained,
       ready: p.ready,
       connected: connected(p, now),
+      signedIn: !!p.profileId,
       score: p.score,
       answered: p.answered,
     })),

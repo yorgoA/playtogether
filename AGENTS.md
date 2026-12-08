@@ -9,6 +9,8 @@ Several people and AI agents work here at the same time. These rules keep their 
 | Frontend | `app/page.tsx`, `app/layout.tsx`, `app/join/`, `app/globals.css`, `components/`, `public/`, `lib/controller/`, `lib/catalog.ts` |
 | Backend | `app/api/`, `lib/server/`, `lib/contract/`, `lib/island/`, `db/`, `drizzle/`, `worker/`, `tests/`, `.github/`, config files in the root |
 
+`.github/CODEOWNERS` follows this table, so GitHub asks the owner of each area to review the pull requests that touch it.
+
 Change only your own area. When a task needs the other area, such as a new API field, stop and say what you need so its owner can make the change. A small edit that cannot land separately is fine if the pull request description points it out.
 
 `lib/island/board.ts` runs on the server and on phones. It is backend-owned, and changes to its exports need a matching frontend change.
@@ -44,5 +46,6 @@ Tables are defined in `db/schema.ts`. Change that file and run `npm run db:gener
 
 - Decide game results, hidden hands, quiz answers and permissions on the server. Never trust the client for them.
 - Never return tokens, password hashes or another player's hand.
-- Profile sessions are stored as SHA-256 hashes, wrong passwords and sign-ups are rate limited (`lib/server/profiles.ts`), and `POST /api/profile` also supports `logoutAll`, `changePassword` and `deleteAccount`. Keep these behaviours when changing it; `tests/security.test.ts` covers them.
+- Profile sessions are stored as SHA-256 hashes, wrong passwords and sign-ups are rate limited (`lib/server/profiles.ts`), and `POST /api/profile` also supports `logoutAll`, `changePassword` and `deleteAccount`, and signing a TV in from a phone (`pairStart`, `pairApprove`, `pairClaim`). Keep these behaviours when changing it; `tests/security.test.ts` and `tests/pairing.test.ts` cover them.
+- Achievements are judged on the server when a match ends (`lib/server/achievements.ts`), from the room as it ended, and saved only for signed-in seats. A phone never claims one.
 - Never commit secrets. Use `.dev.vars`, which Git ignores.

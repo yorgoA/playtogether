@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { QuizPower, QuizType } from '../lib/contract';
 import { dealPowers, startQuiz } from '../lib/server/quiz';
-import { snapshot } from '../lib/server/session';
+import { mutate, newRoom, nextWake, snapshot, tick, type Room } from '../lib/server/session';
 import { findQuestions, ownQuestions, parseTrivia } from '../lib/server/trivia';
 import { DROP, T0, table } from './helpers';
 
@@ -301,5 +301,84 @@ describe('trivia', () => {
     expect(await findQuestions(T0)).toEqual(ownQuestions);
     for (const q of ownQuestions) expect(new Set([q.right, ...q.wrong]).size).toBe(4);
     expect(new Set(ownQuestions.map((q) => q.theme)).size).toBeGreaterThanOrEqual(10);
+  });
+});
+
+describe('a quiz saved between requests', () => {
+  it('plays to the end with a bot, a power, a pause and a tie-break, with the room read back for every request', () => {
+    // As D1 or a Durable Object does: nothing survives a request but what the room stores.
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    let stored = JSON.stringify(newRoom('ABCD', { game: 'quiz', rounds: 5 }));
+    const room = () => JSON.parse(stored) as Room;
+    const save = (r: Room) => void (stored = JSON.stringify(r));
+    let t = T0;
+    const call = (command: Record<string, unknown>, token: string, at = t) => {
+      const r = room();
+      const { extras } = mutate(r, command, token, at, ownQuestions);
+      save(r);
+      return extras;
+    };
+    // What a Durable Object's alarm does at the moment the room asked to wake.
+    const wake = () => {
+      const r = room();
+      t = nextWake(r, t)!;
+      tick(r, t);
+      save(r);
+    };
+    const host = room().hostToken;
+    const ana = call({ action: 'join', name: 'Ana' }, '');
+    call({ action: 'ready', ready: true }, ana.playerToken);
+    call({ action: 'addBot', difficulty: 'hard' }, host);
+    call({ action: 'start' }, host);
+    const bot = room().players.find((p) => p.bot)!.id;
+    const me = () => room().players.find((p) => p.id === ana.playerId)!;
+
+    let paused = false;
+    while (room().phase === 'playing') {
+      const r = room();
+      const q = r.quiz!;
+      const question = q.rounds[r.round - 1];
+      if (q.stage === 'power' && !q.chosen[ana.playerId]) {
+        // All In on the first round, then Ana keeps her powers.
+        call({ action: 'quizPower', round: r.round, power: r.round === 1 ? 'wager' : null }, ana.playerToken);
+        continue;
+      }
+      if (q.stage === 'question' && !me().answered) {
+        if (r.round === 1)
+          expect(q.plays.filter((play) => play.from === ana.playerId)).toEqual([
+            { from: ana.playerId, power: 'wager', to: null, bounced: false },
+          ]);
+        call({ action: 'input', round: r.round, value: question.correct }, ana.playerToken, t + 1_000);
+        if (r.round === 2 && !paused) {
+          // A pause keeps how long Ana took to answer, and moves the bot's moment on with the question.
+          paused = true;
+          call({ action: 'pause' }, host, t + 2_000);
+          call({ action: 'resume' }, host, t + 12_000);
+          const after = room();
+          expect(after.quiz!.picks[ana.playerId].at - after.started).toBe(1_000);
+          expect(nextWake(after, t + 12_000)).toBe(after.started + after.quiz!.aims![bot].at);
+        }
+        continue;
+      }
+      if (q.stage === 'reveal' && r.round === r.rounds) {
+        // Level after the five rounds: one more question between the two.
+        r.players.forEach((p) => (p.score = 3_000));
+        save(r);
+      }
+      if (q.stage === 'question' && r.round > r.rounds && q.aims?.[bot]) {
+        // The bot stays silent in the tie-break, so Ana takes it.
+        delete q.aims[bot];
+        save(r);
+      }
+      wake();
+    }
+
+    expect(paused).toBe(true);
+    expect(room()).toMatchObject({ phase: 'results', deadline: 0, round: 6, tiebreaks: 1 });
+    expect(me().score).toBeGreaterThan(3_000);
+    expect(room().players.find((p) => p.id === bot)!.score).toBe(3_000);
+    // The quiz shows only during the match: the results are the scores.
+    expect(snapshot(room(), t, host).quiz).toBeUndefined();
+    expect(nextWake(room(), t)).toBeNull();
   });
 });

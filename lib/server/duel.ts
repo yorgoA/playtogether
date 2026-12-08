@@ -1,9 +1,16 @@
-import type { DuelView } from '../contract/rooms';
-import { contends, totalRounds } from './rounds';
+import type { Difficulty, DuelView } from '../contract/rooms';
+import type { GameModule, MatchContext } from './engine';
+import { GameError } from './games';
+import { addTiebreak, contends, totalRounds } from './rounds';
 
 // A standoff: everyone draws on the signal and the slowest falls, until one is left standing.
-export type Duel = DuelView & { wasted: number };
+// `aims` holds each bot's plan for this draw: its reaction time, or `early` when it jumps the gun.
+// `done` is the match being over, where `over` is only the round's.
+type Aim = { ms: number } | { early: true };
+export type Duel = DuelView & { wasted: number; aims?: Record<string, Aim>; done?: boolean };
 type Seat = {
+  bot?: boolean;
+  difficulty?: Difficulty;
   id: string;
   score: number;
   answered: boolean;
@@ -12,6 +19,7 @@ type Seat = {
   gained?: number;
 };
 export type DuelRoom = {
+  phase: 'lobby' | 'playing' | 'paused' | 'results' | 'ended';
   duel?: Duel;
   players: Seat[];
   round: number;
@@ -31,11 +39,36 @@ const roundOverMs = 6000;
 // Draws in a row where nobody survives before the round is called off.
 const wasteLimit = 3;
 
-export function newDraw(r: DuelRoom, now: number) {
+// A bot's reaction after the signal, in ms, and how often it jumps the gun.
+const botReaction: Record<Difficulty, { from: number; to: number; early: number }> = {
+  easy: { from: 420, to: 650, early: 0.1 },
+  normal: { from: 290, to: 420, early: 0.03 },
+  hard: { from: 210, to: 300, early: 0 },
+};
+// How long before the signal a bot that jumps the gun shoots.
+const botJumpMs = 400;
+// Nobody reacts faster than this, so a quicker tap was a guess.
+const fastestReactionMs = 80;
+// Most of a late tap's delay we accept as network time: enough to lose a message twice on a slow phone.
+const networkAllowanceMs = 3000;
+
+// Rolled once, when the draw starts, so the plan is saved with the room and holds on every request.
+function planBots(r: DuelRoom) {
+  const d = r.duel!;
+  for (const p of r.players) {
+    if (!p.bot || !d.alive.includes(p.id)) continue;
+    const { from, to, early } = botReaction[p.difficulty ?? 'normal'];
+    d.aims![p.id] =
+      Math.random() < early ? { early: true } : { ms: Math.round(from + Math.random() * (to - from)) };
+  }
+}
+
+function newDraw(r: DuelRoom, now: number) {
   const d = r.duel!;
   // Never reused, so a shot that arrives late cannot count in the next draw.
   d.draw++;
   d.fallen = [];
+  d.aims = {};
   r.revealing = false;
   r.started = now;
   r.deadline = now + drawMs;
@@ -46,9 +79,10 @@ export function newDraw(r: DuelRoom, now: number) {
     p.early = undefined;
     p.gained = 0;
   }
+  planBots(r);
 }
 // After a pause, with the shots already fired kept.
-export function rearm(r: DuelRoom, now: number) {
+function rearm(r: DuelRoom, now: number) {
   if (r.revealing) return;
   r.started = now;
   r.deadline = now + drawMs;
@@ -64,7 +98,7 @@ function newRound(r: DuelRoom, now: number) {
   });
   newDraw(r, now);
 }
-export function startDuel(r: DuelRoom, now: number) {
+function startDuel(r: DuelRoom, now: number) {
   r.duel = { alive: [], draw: 0, fallen: [], winner: null, over: false, wins: {}, wasted: 0 };
   r.round = 0;
   newRound(r, now);
@@ -108,12 +142,12 @@ function bang(r: DuelRoom, now: number) {
   r.revealing = true;
   r.deadline = now + (d.over ? roundOverMs : bangMs);
 }
-export function bangWhenAllShot(r: DuelRoom, now: number) {
+function bangWhenAllShot(r: DuelRoom, now: number) {
   const { alive } = r.duel!;
   if (!r.revealing && r.players.every((p) => p.answered || !alive.includes(p.id))) bang(r, now);
 }
 // Returns false when nothing happened, or 'over' after the last round.
-export function advanceDuel(r: DuelRoom, now: number): boolean | 'over' {
+function advanceDuel(r: DuelRoom, now: number): boolean | 'over' {
   if (now < r.deadline) return false;
   if (!r.revealing) bang(r, now);
   else if (!r.duel!.over) newDraw(r, now);
@@ -122,7 +156,7 @@ export function advanceDuel(r: DuelRoom, now: number): boolean | 'over' {
   return true;
 }
 // A removed player leaves the standoff. Fewer than two players end the match elsewhere.
-export function leaveDuel(r: DuelRoom, id: string, now: number) {
+function leaveDuel(r: DuelRoom, id: string, now: number) {
   const d = r.duel!;
   d.alive = d.alive.filter((other) => other !== id);
   d.fallen = d.fallen.filter((f) => f.id !== id).map((f) => (f.by === id ? { ...f, by: null } : f));
@@ -136,6 +170,88 @@ export function leaveDuel(r: DuelRoom, id: string, now: number) {
   r.revealing = true;
   r.deadline = now + roundOverMs;
 }
-export function duelView({ alive, draw, fallen, winner, over, wins }: Duel): DuelView {
+function duelView({ alive, draw, fallen, winner, over, wins }: Duel): DuelView {
   return { alive, draw, fallen, winner, over, wins };
 }
+
+// When the bots still standing in this draw shoot, as planned when it started.
+function duelWakes(r: DuelRoom): number[] {
+  const d = r.duel;
+  if (!d || r.revealing) return [];
+  return r.players
+    .filter((p) => p.bot && !p.answered && d.alive.includes(p.id) && d.aims?.[p.id])
+    .map((p) => {
+      const aim = d.aims![p.id];
+      return r.signalAt + ('early' in aim ? -botJumpMs : aim.ms);
+    });
+}
+// Shoots for the bots whose moment has come. Returns whether one shot.
+function duelBots(r: DuelRoom, bots: Record<string, Difficulty>, now: number) {
+  const d = r.duel!;
+  if (r.revealing) return false;
+  let acted = false;
+  for (const p of r.players) {
+    const level = bots[p.id];
+    if (!level || p.answered || !d.alive.includes(p.id)) continue;
+    const aim = d.aims?.[p.id];
+    if (!aim || now < r.signalAt + ('early' in aim ? -botJumpMs : aim.ms)) continue;
+    if ('early' in aim) p.early = true;
+    else p.reactionMs = aim.ms;
+    p.answered = true;
+    acted = true;
+  }
+  return acted;
+}
+
+function reactionTime(command: Record<string, unknown>, now: number, signal: number): number | null {
+  const elapsed = now - signal;
+  if (command.early === true || elapsed < 0) return null;
+  const reported = command.reactionMs;
+  if (typeof reported !== 'number' || !Number.isFinite(reported)) throw new GameError('Invalid reaction.');
+  const ms = Math.round(Math.max(reported, elapsed - networkAllowanceMs));
+  return ms < fastestReactionMs ? null : ms;
+}
+
+// Draws, rounds and tie-breaks on a timer, with each shot sent as `input`. The signal, the reveal and the
+// players' shots and scores sit on the room, where the screens already read them, so this game gets the room.
+export const duelModule: GameModule<Duel, DuelView, DuelRoom> = {
+  game: 'reaction',
+  action: 'input',
+  key: 'duel',
+  ownClock: true,
+  start(_players, ctx, r) {
+    startDuel(r, ctx.now);
+    return r.duel!;
+  },
+  move(d, playerId, command, ctx, r) {
+    if (r.revealing || command.draw !== d.draw) throw new GameError('This draw is over.', 409);
+    if (!d.alive.includes(playerId)) throw new GameError('You are out of this round.', 409);
+    const p = r.players.find((other) => other.id === playerId)!;
+    if (p.answered) return;
+    const ms = reactionTime(command, ctx.now, r.signalAt);
+    if (ms === null) p.early = true;
+    else p.reactionMs = ms;
+    p.answered = true;
+    bangWhenAllShot(r, ctx.now);
+  },
+  wake: (_d, r) => [r.deadline, ...duelWakes(r)],
+  // Bots shoot first, so a shot planned before the deadline still counts.
+  tick(d, ctx: MatchContext, r) {
+    const shot = duelBots(r, ctx.bots, ctx.now);
+    if (shot) bangWhenAllShot(r, ctx.now);
+    const moved = advanceDuel(r, ctx.now);
+    if (moved !== 'over') return shot || moved;
+    if (addTiebreak(r)) advanceDuel(r, ctx.now);
+    else d.done = true;
+    return true;
+  },
+  // A fresh signal keeps resuming from giving away the moment.
+  resume: (_d, _ms, ctx, r) => rearm(r, ctx.now),
+  leave(d, playerId, ctx, r) {
+    leaveDuel(r, playerId, ctx.now);
+    if (r.players.length < 2) d.done = true;
+  },
+  over: (d) => !!d.done,
+  score: (_d, playerId, r) => r.players.find((p) => p.id === playerId)?.score ?? 0,
+  view: duelView,
+};

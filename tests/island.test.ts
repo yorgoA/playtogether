@@ -27,6 +27,8 @@ import {
 } from '../lib/island/board';
 import { bankLeft, islandMove, newIsland, startIsland, totalPoints } from '../lib/server/island';
 import { botMove } from '../lib/server/island-bot';
+import { mutate, newRoom, nextWake, snapshot, tick, type Room } from '../lib/server/session';
+import { DROP, T0 } from './helpers';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -542,17 +544,19 @@ describe('longest road', () => {
   });
 });
 
+// Fixed seeds keep a failure reproducible.
+function seeded(seed: number) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 describe('bots', () => {
-  // Fixed seeds keep a failure reproducible.
-  function seeded(seed: number) {
-    return () => {
-      seed = (seed + 0x6d2b79f5) | 0;
-      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
-  it.each([2, 3, 4])('finish legal games with %i players', (count) => {
+  // Twenty-five whole games per table size take up to five seconds on a CI machine, the default limit.
+  const gamesMs = 20_000;
+  it.each([2, 3, 4])('finish legal games with %i players', { timeout: gamesMs }, (count) => {
     for (let seed = 1; seed <= 25; seed++) {
       vi.spyOn(Math, 'random').mockImplementation(seeded(seed));
       const ids = Array.from({ length: count }, (_, i) => 'p' + i),
@@ -569,5 +573,78 @@ describe('bots', () => {
       }
       vi.restoreAllMocks();
     }
+  });
+});
+
+describe('a match saved between requests', () => {
+  // As D1 or a Durable Object does: nothing survives a request but what the room stores.
+  function savedRoom(bots: number) {
+    let stored = JSON.stringify(newRoom('ABCD', { game: 'settlers' }));
+    const room = () => JSON.parse(stored) as Room;
+    const save = (r: Room) => void (stored = JSON.stringify(r));
+    const call = (command: Record<string, unknown>, token: string, now: number) => {
+      const r = room();
+      const { extras } = mutate(r, command, token, now);
+      save(r);
+      return extras;
+    };
+    const host = room().hostToken;
+    const ana = call({ action: 'join', name: 'Ana' }, '', T0);
+    call({ action: 'ready', ready: true }, ana.playerToken, T0);
+    for (let i = 0; i < bots; i++) call({ action: 'addBot', difficulty: 'normal' }, host, T0);
+    call({ action: 'start' }, host, T0);
+    return { room, save, call, host, ana };
+  }
+
+  it('plays to the end with bots and a stand-in, with the room read back for every request', () => {
+    vi.spyOn(Math, 'random').mockImplementation(seeded(7));
+    const { room, save, call, host, ana } = savedRoom(2);
+    // Ana's phone goes quiet before her first roll, so the host lets a bot play her seat.
+    let t = T0 + DROP;
+    call({ action: 'standIn', playerId: ana.playerId }, host, t);
+    for (let steps = 0; room().phase === 'playing'; steps++) {
+      expect(steps).toBeLessThan(5000);
+      // What a Durable Object's alarm does at the moment the room asked to wake.
+      const r = room();
+      t = nextWake(r, t)!;
+      expect(tick(r, t)).toBe(true);
+      save(r);
+    }
+    const r = room();
+    expect(r.phase).toBe('results');
+    // The winner reached the goal on their turn, hidden victory points included, and those count at the end.
+    expect(Math.max(...r.players.map((p) => p.score))).toBeGreaterThanOrEqual(goal);
+    expect(r.players.map((p) => p.score)).toEqual(r.players.map((p) => totalPoints(r.island!, p.id)));
+    expect(snapshot(r, t, ana.playerToken).island!.hand).toEqual(r.island!.hands[ana.playerId]);
+    expect(nextWake(r, t)).toBeNull();
+  });
+
+  it("lets a player's move through before a bot whose moment has come, and moves the bot on the next refresh", () => {
+    const { room, save, call, ana } = savedRoom(1);
+    const bot = room().players.find((p) => p.bot)!.id;
+    // A seven was rolled: both must discard one card, and the bot's pause is long over.
+    const r = room();
+    Object.assign(r.island!, { phase: 'discard', owed: { [ana.playerId]: 1, [bot]: 1 } });
+    r.island!.hands[ana.playerId] = cards({ timber: 8 });
+    r.island!.hands[bot] = cards({ grain: 8 });
+    save(r);
+    const late = T0 + 10_000;
+    expect(nextWake(room(), T0)).toBe(T0 + 1150);
+    const revision = room().island!.revision;
+    call({ action: 'island', move: 'discard', cards: ['timber'], revision }, ana.playerToken, late);
+    expect(room().island!.owed).toEqual({ [bot]: 1 });
+    // The bot waits a moment after Ana's move, then discards when a screen refreshes.
+    call({ action: 'view' }, ana.playerToken, late + 1149);
+    expect(room().island!.owed).toEqual({ [bot]: 1 });
+    call({ action: 'view' }, ana.playerToken, late + 1150);
+    expect(room().island!.phase).toBe('robber');
+  });
+
+  it('refuses moves while paused', () => {
+    const { call, host, ana, room } = savedRoom(1);
+    call({ action: 'pause' }, host, T0 + 100);
+    expect(() =>
+      call({ action: 'island', move: 'roll', revision: room().island!.revision }, ana.playerToken, T0 + 200),
+    ).toThrow('The game is paused.');
   });
 });
