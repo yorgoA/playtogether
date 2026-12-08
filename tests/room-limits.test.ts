@@ -46,6 +46,18 @@ describe('room limits', () => {
     expect((await join(nextDoor.code, 'Next door', elsewhere)).status).toBe(200);
   });
 
+  it("count a phone's repeated join once, so a phone waiting for the host never blocks its address", async () => {
+    const code = await room();
+    const again = () =>
+      roomPost(
+        post('/api/rooms/' + code, { action: 'join', name: 'Ana', joinId: 'phone-of-ana-0001' }, home),
+        ctx(code),
+      );
+    for (let i = 0; i < 100; i++) expect((await again()).status).toBe(200);
+    for (let i = 1; i <= 59; i++) expect((await join(code, 'Phone ' + i)).status).not.toBe(429);
+    expect((await join(code, 'One more')).status).toBe(429);
+  });
+
   it('limit one address to 30 new rooms an hour', async () => {
     for (let i = 0; i < 30; i++) expect((await create()).status).toBe(201);
     const limited = await create();
