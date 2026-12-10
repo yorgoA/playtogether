@@ -1,4 +1,5 @@
 import { covers, locations, resources, robberTile, tilesOf, type BoardView } from '../../lib/island/board';
+import { perfectTrace } from '../../lib/kings/trace';
 import type { Phone } from './phone';
 
 const over = (phone: Phone) => phone.room?.phase === 'results' || phone.expired;
@@ -157,12 +158,21 @@ export async function playKings(phone: Phone, tapMs = () => 200 + phone.world.ra
       const other = others[Math.floor(world.random() * others.length)];
       if (b.phase === 'race' && b.racers.includes(phone.id) && !b.tapped.includes(phone.id)) {
         const shown = world.now();
-        await world.sleep(tapMs());
+        const heaven = b.card?.[0] === '7';
+        const wait = tapMs();
+        await world.sleep(wait / 2);
+        // Like the phone's S pad: the drawing so far is sent once, without waiting for the reply.
+        if (heaven) void send('trace', { points: perfectTrace().slice(0, 100) });
+        await world.sleep(wait / 2);
         const ms = world.now() - shown;
         // Like useRaceTap: the tap is sent until the server has it.
         const racing = () =>
           phone.room?.kings?.phase === 'race' && phone.room.kings.seq === b.seq && !over(phone);
-        while (racing() && !phone.room!.kings!.tapped.includes(phone.id) && !(await send('tap', { ms })))
+        while (
+          racing() &&
+          !phone.room!.kings!.tapped.includes(phone.id) &&
+          !(await send('tap', { ms, ...(heaven ? { points: perfectTrace() } : {}) }))
+        )
           await world.sleep(300);
       } else if (b.phase === 'honor' && answered !== b.seq) {
         answered = b.seq;

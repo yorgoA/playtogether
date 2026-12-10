@@ -3,7 +3,8 @@ import { RoomSnapshot } from '../lib/contract';
 import { POST as account } from '../app/api/profile/route';
 import { POST as roomPost } from '../app/api/rooms/[code]/route';
 import { POST as createRoute } from '../app/api/rooms/route';
-import { raceGraceMs } from '../lib/server/kings';
+import { perfectTrace } from '../lib/kings/trace';
+import { heavenGraceMs, raceGraceMs } from '../lib/server/kings';
 import { mutate, newRoom, nextWake, snapshot, type Room } from '../lib/server/session';
 import { cookieFrom, json, post } from './api-helpers';
 import { useDatabase } from './database';
@@ -62,12 +63,12 @@ describe('Kings Cup', () => {
     send(1, 'done');
     expect(scores()).toEqual([-1, -1, -2]);
     draw(2, '7S');
-    send(2, 'tap');
-    send(2, 'tap');
+    send(2, 'tap', { points: perfectTrace() });
+    send(2, 'tap', { points: perfectTrace() });
     expect(board.phase).toBe('race');
-    send(0, 'tap');
+    send(0, 'tap', { points: perfectTrace() });
     expect(board.phase).toBe('race');
-    mutate(room, { action: 'view' }, room.hostToken, T0 + raceGraceMs);
+    mutate(room, { action: 'view' }, room.hostToken, T0 + heavenGraceMs);
     expect(board.event?.drinkers).toEqual([id(1)]);
     send(2, 'done');
     draw(0, 'JS');
@@ -147,6 +148,63 @@ describe('Kings Cup', () => {
     draw(1, '7S');
     expect(board).toMatchObject({ phase: 'race', tapped: [], raceUntil: undefined, times: undefined });
   });
+  it('clears who drinks once the next turn starts', () => {
+    const { board, send, draw, id } = match();
+    draw(0, '6S');
+    send(1, 'drank');
+    expect(board.event?.drinkers).toEqual([id(1)]);
+    send(0, 'done');
+    expect(board.event).toBeNull();
+    // A catch between turns still shows.
+    draw(1, 'QS');
+    send(1, 'done');
+    send(1, 'catch', { target: id(0) });
+    expect(board.event?.drinkers).toEqual([id(0)]);
+  });
+
+  function heaven(players = 3) {
+    const t = match(players);
+    t.draw(0, '7S');
+    const trace = (seat: number, points: number[], now: number, ms?: number) =>
+      t.play(seat, { action: 'kings', move: 'tap', seq: t.board.seq, points, ms }, now);
+    const view = (now: number) => t.host({ action: 'view' }, now);
+    return { ...t, trace, view };
+  }
+  it('shows each S live on the TV only, and drops drawings that no longer fit', () => {
+    const { room, board, send, play, id, seats } = heaven();
+    const half = perfectTrace().slice(0, 80);
+    send(1, 'trace', { points: half });
+    expect(snapshot(room, T0, room.hostToken).kings?.traces).toEqual({ [id(1)]: half });
+    for (const seat of seats) expect(snapshot(room, T0, seat.token).kings?.traces).toEqual({});
+    send(1, 'trace', { points: [101, 5] });
+    expect(board.traces?.[id(1)]).toEqual(half);
+    play(2, { action: 'kings', move: 'trace', seq: board.seq - 1, points: half });
+    expect(board.traces?.[id(2)]).toBeUndefined();
+  });
+  it('makes a Heaven racer finish the S, and charges for leaving the lines', () => {
+    const { board, trace, id, scores } = heaven();
+    expect(() => trace(0, perfectTrace().slice(0, 100), T0 + 500, 400)).toThrow('whole S');
+    trace(0, perfectTrace(), T0 + 3000, 3000);
+    // Faster, but every other point is well outside the S.
+    const messy = perfectTrace();
+    for (let i = 0; i < messy.length; i += 4) messy[i] = messy[i] > 50 ? 0 : 100;
+    trace(1, messy, T0 + 2000, 2000);
+    trace(2, perfectTrace(), T0 + 3500, 3500);
+    expect(board.accuracy?.[id(0)]).toBe(100);
+    expect(board.accuracy?.[id(1)]).toBeLessThan(60);
+    expect(board.event?.drinkers).toEqual([id(1)]);
+    expect(scores()).toEqual([0, -1, 0]);
+  });
+  it('waits longer for the last S than for the last tap', () => {
+    const { board, trace, view, id } = heaven();
+    trace(0, perfectTrace(), T0 + 2000, 2000);
+    trace(1, perfectTrace(), T0 + 2500, 2500);
+    view(T0 + 2500 + raceGraceMs);
+    expect(board.phase).toBe('race');
+    view(T0 + 2500 + heavenGraceMs);
+    expect(board.event?.drinkers).toEqual([id(2)]);
+  });
+
   it('never sends race times or presses', () => {
     const { room, tap } = race();
     tap(0, T0 + 500, 431.4375);

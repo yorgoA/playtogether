@@ -1,5 +1,6 @@
 import type { KingsView } from '../contract';
 import { cupSips } from '../kings/rules';
+import { finishCoverage, maxTraceValues, missPenaltyMs, scoreTrace } from '../kings/trace';
 import type { GameModule } from './engine';
 import { GameError } from './games';
 
@@ -23,6 +24,9 @@ export type Kings = {
   raceAt?: number;
   raceUntil?: number;
   times?: Record<string, number>;
+  // Heaven: the S each racer has drawn so far, and once they finished, the share of it inside the lines (0–100).
+  traces?: Record<string, number[]>;
+  accuracy?: Record<string, number>;
   // Presses already counted.
   presses?: string[];
   // The sips each player drank. Matches started before it was kept have none and count from 0.
@@ -30,6 +34,8 @@ export type Kings = {
 };
 // How long the last phone may take after everyone else has tapped.
 export const raceGraceMs = 3000;
+// Tracing the S takes longer than a tap, so Heaven waits longer for the last player.
+export const heavenGraceMs = 6000;
 // How much of a tap's delay we accept as a late start on that phone.
 const raceAllowanceMs = 3000;
 type Pour = { drinkers: string[]; amount: number } | null;
@@ -122,6 +128,14 @@ function kingsMove(
   now: number,
 ): Pour {
   const { move, target, text, press } = command;
+  // Drawings in progress arrive often and may arrive late: one that no longer fits is dropped, not an error.
+  if (move === 'trace') {
+    if (command.seq === board.seq && heavenOpenFor(board, player)) {
+      const points = tracePoints(command.points);
+      if (points) board.traces = { ...board.traces, [player]: points };
+    }
+    return null;
+  }
   if (move === 'catch' && typeof press === 'string' && board.presses?.includes(press)) return null;
   if (command.seq !== board.seq) throw new GameError('The table has moved on.', 409);
   const mine = board.order[board.turn] === player;
@@ -140,12 +154,21 @@ function kingsMove(
     if (board.tapped.includes(player)) return null;
     const elapsed = now - (board.raceAt ?? now);
     const reported = typeof command.ms === 'number' && Number.isFinite(command.ms) ? command.ms : elapsed;
-    const ms = Math.min(elapsed, Math.max(reported, elapsed - raceAllowanceMs));
+    let ms = Math.min(elapsed, Math.max(reported, elapsed - raceAllowanceMs));
+    if (board.card![0] === '7') {
+      // Heaven is finished by tracing the S, and every stroke outside the lines costs time.
+      const points = tracePoints(command.points);
+      const { coverage, accuracy } = scoreTrace(points ?? []);
+      if (!points || coverage < finishCoverage) throw new GameError('Trace the whole S first.');
+      ms += Math.round((1 - accuracy) * missPenaltyMs);
+      board.traces = { ...board.traces, [player]: points };
+      board.accuracy = { ...board.accuracy, [player]: Math.round(accuracy * 100) };
+    }
     board.times = { ...board.times, [player]: ms };
     board.tapped.push(player);
     const rest = board.racers.length - board.tapped.length;
     if (rest === 0) return finishRace(board);
-    if (rest === 1) board.raceUntil ??= now + raceGraceMs;
+    if (rest === 1) board.raceUntil ??= now + (board.card![0] === '7' ? heavenGraceMs : raceGraceMs);
     return null;
   }
   if (move === 'drank' && board.phase === 'honor') {
@@ -183,7 +206,16 @@ function kingsMove(
 
 function clearRace(board: Kings) {
   board.racers = [];
-  board.raceAt = board.raceUntil = board.times = undefined;
+  board.raceAt = board.raceUntil = board.times = board.traces = board.accuracy = undefined;
+}
+const heavenOpenFor = (board: Kings, player: string) =>
+  board.phase === 'race' &&
+  board.card?.[0] === '7' &&
+  board.racers.includes(player) &&
+  !board.tapped.includes(player);
+function tracePoints(points: unknown) {
+  if (!Array.isArray(points) || points.length > maxTraceValues) return null;
+  return points.every((n) => Number.isInteger(n) && n >= 0 && n <= 100) ? (points as number[]) : null;
 }
 // Whoever never tapped drinks; when everyone did, the slowest does.
 function finishRace(board: Kings): Pour {
@@ -210,8 +242,10 @@ function nextKings(board: Kings) {
   board.turn = (board.turn + 1) % board.order.length;
   clearCard(board);
 }
+// A new turn starts clean: whoever drank on the last card already did.
 function clearCard(board: Kings) {
   board.seq++;
+  board.event = null;
   board.phase = 'draw';
   board.card = null;
   board.slot = -1;
@@ -230,6 +264,7 @@ function leaveKings(board: Kings, player: string) {
   board.tapped = board.tapped.filter((id) => id !== player);
   if (board.master === player) board.master = null;
   if (board.event) board.event.drinkers = board.event.drinkers.filter((id) => id !== player);
+  if (board.traces?.[player]) delete board.traces[player];
   if (seat < board.turn) board.turn--;
   if (board.turn >= board.order.length) board.turn = 0;
   if (current) clearCard(board);
@@ -238,7 +273,8 @@ function leaveKings(board: Kings, player: string) {
   if (board.phase !== 'race') board.raceUntil = undefined;
 }
 
-function kingsView(board: Kings): KingsView {
+// Only the TV draws everyone's S, so phones are not sent them on every poll.
+function kingsView(board: Kings, host: boolean): KingsView {
   const { left, order, seq, phase, card, slot, racers, tapped, mates, master, rules, kings, event } = board;
   return {
     left,
@@ -255,6 +291,8 @@ function kingsView(board: Kings): KingsView {
     rules,
     kings,
     event,
+    traces: host ? (board.traces ?? {}) : {},
+    accuracy: board.accuracy ?? {},
   };
 }
 
@@ -292,5 +330,5 @@ export const kingsModule: GameModule<Kings, KingsView> = {
   leave: (board, playerId) => leaveKings(board, playerId),
   over: (board) => kingsOver(board) || board.order.length < 2,
   score: (board, playerId) => 0 - (board.sips?.[playerId] ?? 0),
-  view: (board) => kingsView(board),
+  view: (board, viewer) => kingsView(board, viewer.host),
 };
