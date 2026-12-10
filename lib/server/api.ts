@@ -129,7 +129,7 @@ export async function handle(req: Request, rawCode: string) {
         continue;
       }
       const before = r.phase;
-      const { dirty, extras } = mutate(r, command, token, now, questions, joiner);
+      const { dirty, extras, pending } = mutate(r, command, token, now, questions, joiner);
       if (dirty) {
         const result = await store
           .prepare('UPDATE rooms SET state=?, version=version+1, expires=? WHERE code=? AND version=?')
@@ -138,7 +138,11 @@ export async function handle(req: Request, rawCode: string) {
         if (!result.meta.changes) continue;
         if (ended(before, r)) await award(r, now);
       }
-      return reply({ ...extras, room: snapshot(r, now, extras.playerToken || token) });
+      return reply({
+        ...extras,
+        ...(pending && { pending }),
+        room: snapshot(r, now, extras.playerToken || token),
+      });
     }
     throw new GameError('The room is busy. Try again.', 409);
   } catch (e) {

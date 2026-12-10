@@ -123,3 +123,88 @@ describe.each([
     expect(clash.error).toMatch(/Join as a guest/);
   });
 });
+
+describe.each([
+  ['D1', () => {}],
+  [
+    'Durable Objects',
+    () => {
+      bindings.ROOMS = fakeRooms();
+      bindings.ROOM_HOST = 'durable';
+    },
+  ],
+])('seats back mid-match, rooms in %s', (_, setup) => {
+  beforeEach(setup);
+
+  // Sam is signed in, Leo is a guest. Both join Storm Deck, and the host starts it.
+  async function match() {
+    const sam = await signUp('Sam');
+    const { code, hostToken } = CreateRoomResponse.parse(
+      await json(await createRoute(post('/api/rooms', { game: 'storm' }))),
+    );
+    const send = async (body: Record<string, unknown>, token = '', cookie = '') => {
+      const res = await roomPost(
+        post('/api/rooms/' + code, body, {
+          ...(token ? { authorization: 'Bearer ' + token } : {}),
+          ...(cookie ? { cookie } : {}),
+        }),
+        ctx(code),
+      );
+      return { status: res.status, body: await json(res) };
+    };
+    const samSeat = (await send({ action: 'join', joinId: 'phone-of-sam-0001' }, '', sam.cookie)).body;
+    const leoSeat = (await send({ action: 'join', name: 'Leo', joinId: 'phone-of-leo-0001' })).body;
+    for (const s of [samSeat, leoSeat]) await send({ action: 'ready', ready: true }, s.playerToken);
+    expect((await send({ action: 'start' }, hostToken)).status).toBe(200);
+    // Both phones go quiet.
+    vi.setSystemTime(T0 + 30_000);
+    const claims = async () =>
+      RoomResponse.parse((await send({ action: 'view' }, hostToken)).body).room.claims;
+    return { sam, send, samSeat, leoSeat, hostToken, claims };
+  }
+
+  it('gives a signed-in seat back at once on another phone, and asks the host for a guest seat', async () => {
+    const { sam, send, samSeat, leoSeat, claims } = await match();
+    const samBack = await send({ action: 'join', joinId: 'new-phone-of-sam' }, '', sam.cookie);
+    expect(samBack.status).toBe(200);
+    expect(RoomResponse.parse(samBack.body)).not.toHaveProperty('pending');
+    expect(samBack.body.playerId).toBe(samSeat.playerId);
+    expect((await send({ action: 'view' }, samSeat.playerToken)).status).toBe(403);
+
+    const leoBack = await send({ action: 'join', name: 'Leo', joinId: 'new-phone-of-leo', avatar: '🐸' });
+    expect(leoBack.status).toBe(200);
+    expect(RoomResponse.parse(leoBack.body)).toMatchObject({ pending: true, claimCode: expect.any(String) });
+    expect(leoBack.body).not.toHaveProperty('playerToken');
+    expect(await claims()).toEqual([
+      { id: expect.any(String), seat: leoSeat.playerId, avatar: '🐸', code: leoBack.body.claimCode },
+    ]);
+  });
+
+  it("never lets a guest ask for a signed-in player's seat", async () => {
+    const { send, claims } = await match();
+    const asSam = await send({ action: 'join', name: 'Sam', joinId: 'phone-of-a-stranger' });
+    expect(asSam.status).toBe(409);
+    expect(await claims()).toEqual([]);
+  });
+
+  it('keeps a refusal to that guest phone, never to a signed-in player', async () => {
+    const { sam, send, samSeat, hostToken, claims } = await match();
+    const leoBack = await send({ action: 'join', name: 'Leo', joinId: 'shared-phone-0001' });
+    const [claim] = await claims();
+    await send({ action: 'claim', id: claim.id, accept: false }, hostToken);
+    expect((await send({ action: 'join', name: 'Leo', joinId: 'shared-phone-0001' })).status).toBe(403);
+    expect(leoBack.body.pending).toBe(true);
+    // The same phone, signed in as Sam, still gets Sam's seat.
+    const samBack = await send({ action: 'join', joinId: 'shared-phone-0001' }, '', sam.cookie);
+    expect(samBack.status).toBe(200);
+    expect(samBack.body.playerId).toBe(samSeat.playerId);
+  });
+
+  it('gives the seat back to the same phone after the profile is renamed', async () => {
+    const { sam, send, samSeat } = await match();
+    await account(post('/api/profile', { action: 'rename', name: 'Sammy' }, { cookie: sam.cookie }));
+    const again = await send({ action: 'join', joinId: 'phone-of-sam-0001' }, '', sam.cookie);
+    expect(again.status).toBe(200);
+    expect(again.body).toMatchObject({ playerId: samSeat.playerId, playerToken: samSeat.playerToken });
+  });
+});

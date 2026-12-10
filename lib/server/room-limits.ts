@@ -1,5 +1,5 @@
 import { readText } from './body';
-import { client, exhausted, hit, minute } from './profiles';
+import { client, exhausted, hashToken, hit, minute } from './profiles';
 
 // Counted per address, and everyone on one Wi-Fi shares one: a household of 12 phones joining, coming back
 // and retrying stays far below these.
@@ -29,12 +29,24 @@ export async function limitCreate(req: Request, create: () => Promise<Response>)
   return create();
 }
 
-async function action(req: Request) {
+async function command(req: Request) {
   try {
-    return (JSON.parse((await readText(req.clone() as Request)) ?? '') as { action?: unknown }).action;
+    return JSON.parse((await readText(req.clone() as Request)) ?? '') as {
+      action?: unknown;
+      joinId?: unknown;
+    };
   } catch {
-    return undefined;
+    return {};
   }
+}
+// A phone waiting for the host to give its seat back repeats its join every few seconds with the same id, so
+// only its first join counts. Repeating an id gains nothing: it always leads to the same seat.
+async function firstJoin(joinId: unknown) {
+  if (typeof joinId !== 'string' || !joinId) return true;
+  const key = 'rooms:joinid:' + (await hashToken(joinId));
+  if (await exhausted(key, 1)) return false;
+  await hit(key, 1, window);
+  return true;
 }
 
 // GET and POST /api/rooms/:code: joins per address, and codes that lead nowhere, so codes cannot be guessed.
@@ -49,7 +61,8 @@ export async function limitRoom(req: Request, handle: () => Promise<Response>) {
     const wait = await exhausted(misses, unknownCodesPerWindow);
     if (wait) return tooMany('wrong room codes', wait);
   }
-  if (req.method === 'POST' && (await action(req)) === 'join') {
+  const body = req.method === 'POST' ? await command(req) : {};
+  if (body.action === 'join' && (await firstJoin(body.joinId))) {
     const { allowed, retryAfter } = await hit('rooms:join:' + address, joinsPerWindow, window);
     if (!allowed) return tooMany('joins', retryAfter);
   }

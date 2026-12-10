@@ -59,10 +59,11 @@ export class RoomObject extends DurableObject {
     const here = stillHere(r, this.tokens(now), now);
     const before = r.phase;
     try {
-      const { dirty, extras } = mutate(r, command, token, now, questions, joiner);
+      const { dirty, extras, pending } = mutate(r, command, token, now, questions, joiner);
       if (dirty || here) await this.save(r, now);
       if (ended(before, r)) await award(r, now);
-      return { status: 200, body: { ...extras, room: snapshot(r, now, extras.playerToken || token) } };
+      const room = snapshot(r, now, extras.playerToken || token);
+      return { status: 200, body: { ...extras, ...(pending && { pending }), room } };
     } catch (e) {
       if (here) {
         await this.save(r, now);

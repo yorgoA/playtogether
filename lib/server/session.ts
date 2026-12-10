@@ -65,6 +65,16 @@ export type Room = {
   cheers?: { n: number; from: string; emoji: string; at: number }[];
   // Quiz questions this room has had, so a rematch brings new ones.
   asked?: string[];
+  // Phones asking for a seat back mid-match, until the host answers. `joinId` is the asking phone's secret.
+  claims?: {
+    id: string;
+    joinId: string;
+    seat: string;
+    avatar: string;
+    code: string;
+    seen: number;
+    refused?: boolean;
+  }[];
   // Kept by a Durable Object, which pushes every change over a WebSocket.
   live?: boolean;
   botAt?: number;
@@ -84,6 +94,23 @@ type Command = Record<string, unknown>;
 // The profile a phone is signed in to when it joins, read by the server from its session, never from the command.
 export type Joiner = { id: string; name: string; avatar: string };
 const connected = (p: Player, now: number) => !!p.bot || now - p.lastSeen < 25000;
+// A request for a seat goes away once its phone stops repeating it for this long.
+const claimMs = 25000;
+const freshClaims = (r: Room, now: number) => (r.claims ?? []).filter((c) => now - c.seen < claimMs);
+// Requests a room stores, refused ones included. Refused ones make way first. Open ones are never dropped for
+// another, so asking cannot push the real player's request out, and refusals never lock a seat.
+const claimsPerRoom = 20;
+const codeLetters = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+// Shown on the asking phone and to the host, so the host can check whose request it is. Unlike an avatar, only
+// that phone knows it.
+const claimCode = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(4)), (v) => codeLetters[v % codeLetters.length]).join('');
+// Requests the host can still answer: their seat is still quiet.
+const openClaims = (r: Room, now: number) =>
+  freshClaims(r, now).filter((c) => {
+    const seat = r.players.find((p) => p.id === c.seat);
+    return !c.refused && !!seat && !connected(seat, now);
+  });
 const context = (r: Room, now: number): MatchContext => ({
   now,
   connected: r.players.filter((p) => connected(p, now)).map((p) => p.id),
@@ -169,6 +196,7 @@ function lobby(r: Room) {
   r.round = 0;
   delete r.tiebreaks;
   delete r.contenders;
+  delete r.claims;
   r.deadline = 0;
   r.signalAt = 0;
   for (const m of modules) clearMatch(m, r);
@@ -187,6 +215,7 @@ function clearStandIns(r: Room) {
 }
 function removePlayer(r: Room, p: Player, now: number) {
   const before = r.phase;
+  r.claims = r.claims?.filter((c) => c.seat !== p.id);
   dropPlayer(r, p, now);
   if (before !== 'results' && r.phase === 'results') r.endedEarly = true;
 }
@@ -233,6 +262,32 @@ function start(r: Room, now: number, questions: Question[]) {
   const engine = moduleForGame(r.game);
   if (engine) startMatch(engine, r, { ...context(r, now), questions });
 }
+// What a command changed, and what a join answers besides the room: the seat, or that the host has yet to agree.
+type Mutation = { dirty: boolean; extras: Record<string, string>; pending?: boolean };
+// Mid-match, a guest's seat may hold a hidden hand, so it moves to another phone only once the host agrees. The
+// phone repeats its join with the same id until then, and gets the seat back through it.
+function claimSeat(r: Room, seat: Player, joinId: string | undefined, avatar: string, now: number): Mutation {
+  if (!joinId) throw new GameError('Ask the host to let you back in.', 409);
+  // One open request per phone: asking for another seat replaces the one before.
+  r.claims = freshClaims(r, now).filter((c) => c.joinId !== joinId || c.seat === seat.id || c.refused);
+  const claim = r.claims.find((c) => c.joinId === joinId && c.seat === seat.id && !c.refused);
+  if (claim) {
+    // Repeats only refresh the request now and then, so a waiting phone barely writes the room.
+    const dirty = now - claim.seen > 5000 || claim.avatar !== avatar;
+    if (dirty) Object.assign(claim, { seen: now, avatar });
+    return { dirty, extras: { claimCode: claim.code }, pending: true };
+  }
+  if (r.claims.length >= claimsPerRoom) {
+    const refused = r.claims.find((c) => c.refused);
+    if (!refused) throw new GameError('Too many phones are asking for seats. Ask the host.', 409);
+    r.claims = r.claims.filter((c) => c !== refused);
+  }
+  let code = claimCode();
+  while (r.claims.some((c) => c.code === code)) code = claimCode();
+  r.claims.push({ id: crypto.randomUUID(), joinId, seat: seat.id, avatar, code, seen: now });
+  return { dirty: true, extras: { claimCode: code }, pending: true };
+}
+
 function textField(value: unknown, max: number, label: string): string {
   if (typeof value !== 'string' || !value.trim() || value.trim().length > max)
     throw new GameError('Choose a valid ' + label + '.');
@@ -246,31 +301,61 @@ export function mutate(
   now: number,
   questions: Question[] = [],
   joiner?: Joiner,
-) {
+): Mutation {
   const { action } = command;
   let dirty = advance(r, now);
   const extras: Record<string, string> = {};
   if (action === 'join') {
     const joinId = typeof command.joinId === 'string' ? command.joinId : undefined;
-    const again = joinId ? r.players.find((p) => p.joinId === joinId) : undefined;
-    if (again && r.phase !== 'ended') {
-      // The same phone repeating a join. Both replies carry the same token, so either one works.
-      again.lastSeen = now;
-      again.standIn = undefined;
-      return { dirty: true, extras: { playerId: again.id, playerToken: again.token } };
-    }
     const profile = command.guest === true ? undefined : joiner;
     const wanted = profile
       ? profile.name.toLowerCase()
       : typeof command.name === 'string'
         ? command.name.trim().toLowerCase()
         : '';
+    // The same phone repeating a join. In the lobby its join id alone gives the seat back, even under a corrected
+    // nickname. Mid-match, a phone asking for another seat than the one its join id holds makes a new request. A
+    // profile's seat is found by the profile, as its name may have changed since.
+    const again = joinId
+      ? r.players.find(
+          (p) =>
+            p.joinId === joinId &&
+            (r.phase === 'lobby' ||
+              (profile ? p.profileId === profile.id : !wanted || p.name.toLowerCase() === wanted)),
+        )
+      : undefined;
+    if (again && r.phase !== 'ended') {
+      // Both replies carry the same token, so either one works.
+      again.lastSeen = now;
+      again.standIn = undefined;
+      return { dirty: true, extras: { playerId: again.id, playerToken: again.token } };
+    }
     // A signed-in seat comes back to its own profile only, so a guest cannot play as someone's profile.
     const dropped = r.players.find((p) =>
       profile ? p.profileId === profile.id : !p.profileId && p.name.toLowerCase() === wanted,
     );
     if (dropped && profile && connected(dropped, now))
       throw new GameError('You are already playing in this room on another phone.', 409);
+    // A refusal answers that guest join id for the seat it asked for, under its nickname, even once the seat went
+    // to another phone. It lasts 25 s, or less when a full room makes way for new requests. The phone asks again
+    // with a new id.
+    const refused =
+      !profile &&
+      !!joinId &&
+      freshClaims(r, now).some(
+        (c) =>
+          c.joinId === joinId &&
+          c.refused &&
+          r.players.find((p) => p.id === c.seat)?.name.toLowerCase() === wanted,
+      );
+    if (refused) throw new GameError('The host did not give you this seat.', 403);
+    // Mid-match, a guest only gets a quiet seat back once the host agrees. A signed-in player gets theirs at once,
+    // on any phone: only their own profile can ask for it.
+    if (dropped && !profile && !connected(dropped, now) && r.phase !== 'lobby' && r.phase !== 'ended') {
+      const avatar = textField(command.avatar ?? '🎮', 32, 'avatar');
+      const claimed = claimSeat(r, dropped, joinId, avatar, now);
+      return { ...claimed, dirty: dirty || claimed.dirty };
+    }
     if (dropped && !connected(dropped, now) && r.phase !== 'ended') {
       // A fresh token moves the seat to this phone; the old one stops working.
       dropped.token = crypto.randomUUID();
@@ -420,6 +505,27 @@ export function mutate(
       case 'end':
         r.phase = 'ended';
         break;
+      case 'claim': {
+        // Gone once its phone stops asking, or once the seat's own phone is back.
+        const claim = openClaims(r, now).find((c) => c.id === command.id);
+        const seat = claim && r.players.find((p) => p.id === claim.seat);
+        if (!claim || !seat) throw new GameError('That request has gone.', 409);
+        if (command.accept === true) {
+          // A fresh token moves the seat to the asking phone; the old one stops working.
+          seat.token = crypto.randomUUID();
+          seat.joinId = claim.joinId;
+          seat.lastSeen = now;
+          seat.standIn = undefined;
+          // One phone holds one seat: its request for any other seat goes away with this one.
+          for (const other of r.players)
+            if (other !== seat && other.joinId === claim.joinId) other.joinId = undefined;
+          r.claims = r.claims!.filter((c) => c.joinId !== claim.joinId || c.refused);
+          // Anyone else asking for the same seat is turned down. A refusal holds 25 s from now.
+          for (const other of r.claims)
+            if (other.seat === seat.id) Object.assign(other, { refused: true, seen: now });
+        } else Object.assign(claim, { refused: true, seen: now });
+        break;
+      }
       case 'kick': {
         const p = r.players.find((p) => p.id === command.playerId);
         if (r.island && (r.phase === 'playing' || r.phase === 'paused'))
@@ -478,6 +584,7 @@ export function snapshot(r: Room, now: number, token = ''): RoomSnapshot {
     revealing: Boolean(r.revealing),
     correct: quiz?.correct ?? null,
     question: quiz?.question ?? null,
+    claims: host ? openClaims(r, now).map(({ id, seat, avatar, code }) => ({ id, seat, avatar, code })) : [],
     cheers: (r.cheers ?? [])
       .filter((c) => now - c.at < cheerMs)
       .map(({ n, from, emoji }) => ({ n, from, emoji })),
