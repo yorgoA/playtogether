@@ -53,3 +53,4 @@
 .pt-confirm{max-width:min(92vw,460px);padding:28px;border-radius:16px;background:#1d1c24;border:1px solid #4a4753;color:#f8f7fc}
 .pt-confirm::backdrop{background:#0b0b10cc}
 .pt-confirm h2{margin:0 0 8px}.pt-confirm p{margin:0 0 20px;color:#c9c7d3}
+.pt-claim{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 10px}.pt-claim p{flex:1;min-width:14em;margin:0}.pt-claim strong{letter-spacing:.15em;color:var(--pt-lime);font-size:1.25em}.pt-waiting .pt-code{margin:.4em 0 .8em}

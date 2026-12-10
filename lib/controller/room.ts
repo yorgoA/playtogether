@@ -9,16 +9,19 @@ export const drinking=(game:GameId)=>game==='pyramid'||game==='kings';
 export const scoreText=(game:GameId,score:number)=>drinking(game)?Math.abs(score)+(score===-1?' sip':' sips'):score+' pts';
 export const avatars=['🦊','🐼','🐸','🐙','🐯','🐨','🐧','🐱'];
 export const colors=['#c3f76a','#bc96ff','#ffae65','#ff83b1','#69dafa','#ffdf75'];
-export type Player={bot?:boolean,difficulty?:Difficulty,standIn?:boolean,early?:boolean,reactionMs?:number,gained?:number,id:string,name:string,color:string,avatar:string,score:number,ready:boolean,connected:boolean,answered:boolean};
-export type Room={cheers:{n:number,from:string,emoji:string}[],quiz?:QuizView,duel?:DuelView,pausedAt:number,pyramid?:PyramidView,kings?:KingsView,storm?:StormView,island?:import('../island/board').BoardView,revealing?:boolean,correct?:number|null,code:string,game:GameId,round:number,rounds:number,tiebreak:boolean,contenders:string[],phase:'lobby'|'playing'|'paused'|'results'|'ended',question:{text:string,options:string[]}|null,deadline:number,signalAt:number|null,serverTime:number,players:Player[]};
+export type Player={signedIn?:boolean,bot?:boolean,difficulty?:Difficulty,standIn?:boolean,early?:boolean,reactionMs?:number,gained?:number,id:string,name:string,color:string,avatar:string,score:number,ready:boolean,connected:boolean,answered:boolean};
+export type Room={cheers:{n:number,from:string,emoji:string}[],quiz?:QuizView,duel?:DuelView,pausedAt:number,pyramid?:PyramidView,kings?:KingsView,storm?:StormView,island?:import('../island/board').BoardView,revealing?:boolean,correct?:number|null,code:string,game:GameId,round:number,rounds:number,tiebreak:boolean,contenders:string[],phase:'lobby'|'playing'|'paused'|'results'|'ended',question:{text:string,options:string[]}|null,deadline:number,signalAt:number|null,serverTime:number,players:Player[],claims?:Claim[]};
+// A phone asking for a seat back mid-match. Only the host screen gets them.
+type Claim={id:string,seat:string,avatar:string,code:string};
 export type Seat={code:string,token:string,game?:string,id?:string};
 export const hostKey='playtogether.host';
 export const phoneKey='playtogether.phone';
 export function saved(key:string):Seat|null {try{return JSON.parse(localStorage.getItem(key)||'null')}catch{return null}}
 export class RoomError extends Error {constructor(message:string,readonly status:number){super(message)}}
-type ApiPayload={room:Room,code?:string,hostToken?:string,playerId?:string,playerToken?:string,error?:string};
+type Reply={room:Room,code?:string,hostToken?:string,playerId?:string,playerToken?:string,pending?:boolean,claimCode?:string};
+type ApiPayload=Reply&{error?:string};
 const lost='Connection lost. Trying again may help.';
-export async function api(path:string,body?:Record<string,unknown>,token?:string):Promise<{room:Room,code?:string,hostToken?:string,playerId?:string,playerToken?:string}> {
+export async function api(path:string,body?:Record<string,unknown>,token?:string):Promise<Reply> {
  // Without a limit, a stalled connection would never reach a retry.
  const stop=new AbortController(),timer=setTimeout(()=>stop.abort(),5000);
  try{
@@ -39,12 +42,15 @@ function joinId(code:string):string {
  try{sessionStorage.setItem(joinKey,JSON.stringify({code,id}))}catch{}
  return id;
 }
-// Joins a room, asking again when the connection fails but not when the server says no.
+export const forgetJoin=()=>{try{sessionStorage.removeItem(joinKey)}catch{}};
+// Joins a room, asking again when the connection fails but not when the server says no. Mid-match, a guest's seat
+// may come back `pending` until the host agrees: the join id is kept so the next try is the same request. After
+// a refusal (403) a new id asks again.
 export async function joinRoom(code:string,player:{name:string,avatar:string,color:string}) {
  const id=joinId(code);
  for(let tries=1;;tries++){
-  try{const r=await api('/'+encodeURIComponent(code),{action:'join',...player,joinId:id});try{sessionStorage.removeItem(joinKey)}catch{}return r}
-  catch(e){if(tries>=4||(e instanceof RoomError&&e.status>=400&&e.status<500))throw e;await new Promise(done=>setTimeout(done,700))}
+  try{const r=await api('/'+encodeURIComponent(code),{action:'join',...player,joinId:id});if(!r.pending)forgetJoin();return r}
+  catch(e){if(e instanceof RoomError&&e.status===403)forgetJoin();if(tries>=4||(e instanceof RoomError&&e.status>=400&&e.status<500))throw e;await new Promise(done=>setTimeout(done,700))}
  }
 }
 export function useRoom(seat:Seat|null,onExpired:()=>void) {
