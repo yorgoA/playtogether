@@ -170,11 +170,12 @@ describe('Kings Cup', () => {
     const view = (now: number) => t.host({ action: 'view' }, now);
     return { ...t, trace, view };
   }
-  it('shows each S live while it is drawn, and drops drawings that no longer fit', () => {
-    const { room, board, send, play, id } = heaven();
+  it('shows each S live on the TV only, and drops drawings that no longer fit', () => {
+    const { room, board, send, play, id, seats } = heaven();
     const half = perfectTrace().slice(0, 80);
     send(1, 'trace', { points: half });
     expect(snapshot(room, T0, room.hostToken).kings?.traces).toEqual({ [id(1)]: half });
+    for (const seat of seats) expect(snapshot(room, T0, seat.token).kings?.traces).toEqual({});
     send(1, 'trace', { points: [101, 5] });
     expect(board.traces?.[id(1)]).toEqual(half);
     play(2, { action: 'kings', move: 'trace', seq: board.seq - 1, points: half });

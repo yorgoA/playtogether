@@ -273,7 +273,8 @@ function leaveKings(board: Kings, player: string) {
   if (board.phase !== 'race') board.raceUntil = undefined;
 }
 
-function kingsView(board: Kings): KingsView {
+// Only the TV draws everyone's S, so phones are not sent them on every poll.
+function kingsView(board: Kings, host: boolean): KingsView {
   const { left, order, seq, phase, card, slot, racers, tapped, mates, master, rules, kings, event } = board;
   return {
     left,
@@ -290,7 +291,7 @@ function kingsView(board: Kings): KingsView {
     rules,
     kings,
     event,
-    traces: board.traces ?? {},
+    traces: host ? (board.traces ?? {}) : {},
     accuracy: board.accuracy ?? {},
   };
 }
@@ -329,5 +330,5 @@ export const kingsModule: GameModule<Kings, KingsView> = {
   leave: (board, playerId) => leaveKings(board, playerId),
   over: (board) => kingsOver(board) || board.order.length < 2,
   score: (board, playerId) => 0 - (board.sips?.[playerId] ?? 0),
-  view: (board) => kingsView(board),
+  view: (board, viewer) => kingsView(board, viewer.host),
 };

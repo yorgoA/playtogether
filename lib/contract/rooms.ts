@@ -253,7 +253,8 @@ const Kings = z
       .object({ drinkers: z.array(z.string()), amount: z.number().int(), caught: z.boolean() })
       .strict()
       .nullable(),
-    // Heaven: each racer's S so far, shown live on the TV, and how much of it stayed in the lines once done.
+    // Heaven: each racer's S so far (only the host screen gets them, phones get {}), and how much of it stayed in
+    // the lines once done.
     traces: z.record(z.string(), z.array(z.number().int().min(0).max(100))),
     accuracy: z.record(z.string(), z.number().int().min(0).max(100)),
   })
